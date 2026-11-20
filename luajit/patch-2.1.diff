@@ -1,0 +1,527 @@
+diff -ruN -x '*.orig' -x '*.rej' -x '*.o' luajit-2.1/src/lib_os.c luajit-2.1-new/src/lib_os.c
+--- luajit-2.1/src/lib_os.c	2026-11-20 00:14:08.963251379 +0000
++++ luajit-2.1/src/lib_os.c	2026-11-20 00:14:09.107252066 +0000
+@@ -80,7 +80,18 @@
+   lj_err_caller(L, LJ_ERR_OSUNIQF);
+   return 0;
+ #else
+-#if LJ_TARGET_POSIX
++#if defined(__amigaos4__)
++  char buf[15+1];
++  int fp;
++  /* T: is the AmigaOS 4 standard temporary directory (RAM disk).
++  ** /tmp does not exist on AmigaOS 4. mkstemp works with T: via clib4/newlib. */
++  strcpy(buf, "T:lua_XXXXXX");
++  fp = mkstemp(buf);
++  if (fp != -1)
++    close(fp);
++  else
++    lj_err_caller(L, LJ_ERR_OSUNIQF);
++#elif LJ_TARGET_POSIX
+   char buf[15+1];
+   int fp;
+   strcpy(buf, "/tmp/lua_XXXXXX");
+diff -ruN -x '*.orig' -x '*.rej' -x '*.o' luajit-2.1/src/lj_alloc.c luajit-2.1-new/src/lj_alloc.c
+--- luajit-2.1/src/lj_alloc.c	2026-11-20 00:14:08.964251384 +0000
++++ luajit-2.1/src/lj_alloc.c	2026-11-20 00:14:09.108252071 +0000
+@@ -89,8 +89,14 @@
+ #else
+ 
+ #include <errno.h>
++#if defined(__amigaos4__) && defined(__NEWLIB__)
++/* newlib has no sys/mman.h; use the in-port shim backed by exec APIs.  */
++/* Ref: lj_amiga_mmap.c, /opt/autodocs/ppc-amigaos/Documentation/AutoDocs/exec.doc */
++#include "lj_amiga_mmap.h"
++#else
+ /* If this include fails, then rebuild with: -DLUAJIT_USE_SYSMALLOC */
+ #include <sys/mman.h>
++#endif
+ 
+ #define LJ_ALLOC_MMAP		1
+ 
+diff -ruN -x '*.orig' -x '*.rej' -x '*.o' luajit-2.1/src/lj_amiga_mmap.c luajit-2.1-new/src/lj_amiga_mmap.c
+--- luajit-2.1/src/lj_amiga_mmap.c	1970-01-01 00:00:00.000000000 +0000
++++ luajit-2.1/src/lj_amiga_mmap.c	2026-11-20 00:14:09.209252552 +0000
+@@ -0,0 +1,192 @@
++/*
++** AmigaOS 4 mmap/munmap/mprotect shim for newlib builds.
++**
++** Reference implementations (read before modifying):
++**   /opt/code/clib4/library/posix/mmap.c
++**   /opt/code/clib4/library/posix/mprotect.c
++**   /opt/code/clib4/library/posix/munmap.c
++**
++** Autodoc references:
++**   /opt/autodocs/ppc-amigaos/Documentation/AutoDocs/exec.doc
++**     - AllocVecTags, FreeVec, GetInterface, DropInterface,
++**       SuperState, UserState, SetMemoryAttrs, GetMemoryAttrs
++**
++** SDK headers:
++**   /opt/ppc-amigaos/ppc-amigaos/SDK/include/include_h/exec/memory.h
++**     - MEMF_EXECUTABLE, MEMF_SHARED, MEMATTRF_* flags
++**   /opt/ppc-amigaos/ppc-amigaos/SDK/include/include_h/interfaces/exec.h
++**     - struct MMUIFace, SetMemoryAttrs, GetMemoryAttrs
++*/
++
++#if defined(__amigaos4__) && defined(__NEWLIB__)
++
++#include "lj_amiga_mmap.h"
++
++#include <proto/exec.h>       /* AllocVecTags, FreeVec, GetInterface,    */
++                              /* DropInterface, SuperState, UserState     */
++#include <exec/memory.h>      /* MEMF_EXECUTABLE, MEMF_SHARED            */
++#include <interfaces/exec.h>  /* struct MMUIFace                         */
++#include <exec/types.h>       /* ULONG, APTR                             */
++
++#include <stdint.h>
++#include <string.h>
++#include <errno.h>
++
++/* ------------------------------------------------------------------------ */
++
++#define LJ_AMIGA_PAGE_SIZE   4096UL
++#define LJ_AMIGA_MMAP_MAGIC  0x4C4A4D4DUL   /* 'LJMM' */
++
++/*
++** Tracking header stored in the page immediately before the returned
++** user pointer. Layout (same as clib4's mmap_internal.h):
++**
++**   alloc_base ---> [ header page (4096 bytes)          ]
++**                   [   ...                             ]
++**                   [   LJAmigaMmapHdr at end of page   ]
++**   user_ptr  ---> [ user data (len bytes)              ]
++*/
++typedef struct {
++  uint32_t magic;        /* LJ_AMIGA_MMAP_MAGIC — detect double-free   */
++  void    *alloc_base;   /* original AllocVecTags pointer               */
++  size_t   alloc_size;   /* total allocated bytes (page + len)          */
++  int      exec_alloc;   /* 1 if from MEMF_EXECUTABLE pool              */
++} LJAmigaMmapHdr;
++
++/* Access the header stored just before the user pointer. */
++static LJAmigaMmapHdr *lj_amiga_mmap_hdr(void *user_ptr)
++{
++  LJAmigaMmapHdr *hdr =
++    (LJAmigaMmapHdr *)((char *)user_ptr - sizeof(LJAmigaMmapHdr));
++  if (hdr->magic == LJ_AMIGA_MMAP_MAGIC)
++    return hdr;
++  return NULL;
++}
++
++/* MEMATTRF access-mode bits occupy bits 6-7; strip them for merging.
++** MEMATTRF_EXECUTE is bit 9.
++** See: exec/memory.h, interfaces/exec.h                               */
++#define LJ_AMIGA_MEMATTRF_ACCESS_MASK  ((ULONG)(3UL << 6))
++#define LJ_AMIGA_MEMATTRF_EXEC_MASK    ((ULONG)MEMATTRF_EXECUTE)
++
++/* ------------------------------------------------------------------------ */
++
++void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset)
++{
++  (void)addr; (void)flags; (void)fd; (void)offset;
++  /* MAP_FIXED and file-backed mappings are not needed by LuaJIT. */
++
++  if (len == 0) { errno = EINVAL; return MAP_FAILED; }
++
++  int    exec_alloc = (prot & PROT_EXEC) != 0;
++  size_t alloc_size = LJ_AMIGA_PAGE_SIZE + len;
++  void  *block;
++
++  if (exec_alloc) {
++    /*
++    ** MEMF_EXECUTABLE allocates from the hardware executable pool.
++    ** On E5500/MPC74xx the I-TLB execute permission is determined at
++    ** allocation time; SetMemoryAttrs(MEMATTRF_EXECUTE) on memory NOT
++    ** from this pool is silently ignored and causes an ISI on execution.
++    ** Ref: exec.doc - AllocVecTags, exec/memory.h - MEMF_EXECUTABLE
++    */
++    block = AllocVecTags(alloc_size,
++                AVT_Type,      MEMF_EXECUTABLE,
++                AVT_Alignment, LJ_AMIGA_PAGE_SIZE,
++                TAG_DONE);
++  } else {
++    block = AllocVecTags(alloc_size,
++                AVT_Type,      MEMF_SHARED,
++                AVT_Alignment, LJ_AMIGA_PAGE_SIZE,
++                TAG_DONE);
++  }
++
++  if (!block) { errno = ENOMEM; return MAP_FAILED; }
++
++  memset(block, 0, alloc_size);
++
++  void          *user_ptr = (char *)block + LJ_AMIGA_PAGE_SIZE;
++  LJAmigaMmapHdr *hdr     =
++    (LJAmigaMmapHdr *)((char *)user_ptr - sizeof(LJAmigaMmapHdr));
++
++  hdr->magic      = LJ_AMIGA_MMAP_MAGIC;
++  hdr->alloc_base = block;
++  hdr->alloc_size = alloc_size;
++  hdr->exec_alloc = exec_alloc;
++
++  return user_ptr;
++}
++
++/* ------------------------------------------------------------------------ */
++
++int munmap(void *addr, size_t len)
++{
++  (void)len;
++  if (!addr || addr == MAP_FAILED) { errno = EINVAL; return -1; }
++
++  LJAmigaMmapHdr *hdr = lj_amiga_mmap_hdr(addr);
++  if (!hdr) { errno = EINVAL; return -1; }
++
++  void *alloc_base = hdr->alloc_base;
++  hdr->magic = 0;  /* poison to catch double-free */
++  FreeVec(alloc_base);
++  return 0;
++}
++
++/* ------------------------------------------------------------------------ */
++
++int mprotect(void *addr, size_t len, int prot)
++{
++  if (!addr) { errno = EINVAL; return -1; }
++  if (len == 0) return 0;
++  if ((uintptr_t)addr & (LJ_AMIGA_PAGE_SIZE - 1)) { errno = EINVAL; return -1; }
++
++  /* Refuse to add PROT_EXEC to non-MEMF_EXECUTABLE memory.
++  ** The hardware will not honour it; pretending otherwise causes ISI crashes.
++  ** Ref: exec.doc - SetMemoryAttrs, mprotect.c in clib4 source           */
++  LJAmigaMmapHdr *hdr = lj_amiga_mmap_hdr(addr);
++  if (hdr && (prot & PROT_EXEC) && !hdr->exec_alloc) {
++    errno = EACCES;
++    return -1;
++  }
++
++  /*
++  ** Apply MMU protection via the exec "mmu" interface.
++  ** SetMemoryAttrs / GetMemoryAttrs live in struct MMUIFace, not IExec.
++  ** Must be called in supervisor mode (SuperState / UserState).
++  ** Ref: exec.doc - GetInterface, SuperState, UserState, SetMemoryAttrs
++  **      interfaces/exec.h - struct MMUIFace
++  */
++  struct MMUIFace *IMMU = (struct MMUIFace *)
++    GetInterface((struct Library *)IExec->Data.LibBase, "mmu", 1, NULL);
++
++  if (IMMU) {
++    /* Build the new attribute word:
++    **  - strip access and execute bits from current attrs
++    **  - OR in the new protection bits
++    **  - preserve all other bits (cache, coherency, etc.)               */
++    ULONG new_attrs;
++    if (prot == PROT_NONE) {
++      new_attrs = MEMATTRF_SUPER_RW;          /* user: no access         */
++    } else if (prot & PROT_WRITE) {
++      new_attrs = MEMATTRF_READ_WRITE;        /* user: read/write        */
++    } else {
++      new_attrs = MEMATTRF_READ_ONLY;         /* user: read-only         */
++    }
++    if (prot & PROT_EXEC) {
++      new_attrs |= MEMATTRF_EXECUTE;
++    }
++
++    APTR stack = SuperState();
++    ULONG current = GetMemoryAttrs(addr, 0);
++    current &= ~(LJ_AMIGA_MEMATTRF_ACCESS_MASK | LJ_AMIGA_MEMATTRF_EXEC_MASK);
++    SetMemoryAttrs(addr, (ULONG)len, current | new_attrs);
++    if (stack) UserState(stack);
++
++    DropInterface((struct Interface *)IMMU);
++  }
++
++  return 0;
++}
++
++#endif /* __amigaos4__ && __NEWLIB__ */
+diff -ruN -x '*.orig' -x '*.rej' -x '*.o' luajit-2.1/src/lj_amiga_mmap.h luajit-2.1-new/src/lj_amiga_mmap.h
+--- luajit-2.1/src/lj_amiga_mmap.h	1970-01-01 00:00:00.000000000 +0000
++++ luajit-2.1/src/lj_amiga_mmap.h	2026-11-20 00:14:09.207252543 +0000
+@@ -0,0 +1,37 @@
++/*
++** Minimal mmap/munmap/mprotect shim for AmigaOS 4 newlib builds.
++** Uses exec AllocVecTags(MEMF_EXECUTABLE/MEMF_SHARED) and SetMemoryAttrs.
++** Reference: /opt/code/clib4/library/posix/mmap.c, mprotect.c, munmap.c
++**            /opt/ppc-amigaos/ppc-amigaos/SDK/clib4/include/sys/mman.h
++*/
++#ifndef LJ_AMIGA_MMAP_H
++#define LJ_AMIGA_MMAP_H
++
++#if defined(__amigaos4__) && defined(__NEWLIB__)
++
++#include <stddef.h>   /* size_t */
++#include <sys/types.h> /* off_t */
++
++/* Protection flags — match clib4/sys/mman.h values */
++#define PROT_READ       0x1
++#define PROT_WRITE      0x2
++#define PROT_EXEC       0x4
++#define PROT_NONE       0x0
++
++/* Mapping flags */
++#define MAP_SHARED      0x01
++#define MAP_PRIVATE     0x02
++#define MAP_FIXED       0x10
++#define MAP_ANONYMOUS   0x20
++#define MAP_ANON        MAP_ANONYMOUS
++
++/* Error sentinel */
++#define MAP_FAILED      ((void *)-1)
++
++extern void *mmap(void *addr, size_t len, int prot, int flags,
++                  int fd, off_t offset);
++extern int   munmap(void *addr, size_t len);
++extern int   mprotect(void *addr, size_t len, int prot);
++
++#endif /* __amigaos4__ && __NEWLIB__ */
++#endif /* LJ_AMIGA_MMAP_H */
+diff -ruN -x '*.orig' -x '*.rej' -x '*.o' luajit-2.1/src/lj_arch.h luajit-2.1-new/src/lj_arch.h
+--- luajit-2.1/src/lj_arch.h	2026-11-20 00:14:08.965251389 +0000
++++ luajit-2.1/src/lj_arch.h	2026-11-20 00:14:09.213252571 +0000
+@@ -39,6 +39,7 @@
+ #define LUAJIT_OS_OSX		3
+ #define LUAJIT_OS_BSD		4
+ #define LUAJIT_OS_POSIX		5
++#define LUAJIT_OS_AMIGA		6
+ 
+ /* Number mode. */
+ #define LJ_NUMMODE_SINGLE	0	/* Single-number mode only. */
+@@ -99,6 +100,8 @@
+ #elif defined(__GNU__)
+ #define LJ_TARGET_HURD		1
+ #define LUAJIT_OS	LUAJIT_OS_POSIX
++#elif defined(__amigaos4__) || defined(__morphos__)
++#define LUAJIT_OS	LUAJIT_OS_AMIGA
+ #else
+ #define LUAJIT_OS	LUAJIT_OS_OTHER
+ #endif
+@@ -116,6 +119,8 @@
+ #define LJ_OS_NAME	"BSD"
+ #elif LUAJIT_OS == LUAJIT_OS_POSIX
+ #define LJ_OS_NAME	"POSIX"
++#elif LUAJIT_OS == LUAJIT_OS_AMIGA
++#define LJ_OS_NAME	"Amiga"
+ #else
+ #define LJ_OS_NAME	"Other"
+ #endif
+@@ -124,9 +129,16 @@
+ #define LJ_TARGET_LINUX		(LUAJIT_OS == LUAJIT_OS_LINUX)
+ #define LJ_TARGET_OSX		(LUAJIT_OS == LUAJIT_OS_OSX)
+ #define LJ_TARGET_BSD		(LUAJIT_OS == LUAJIT_OS_BSD)
++#define LJ_TARGET_AMIGA		(LUAJIT_OS == LUAJIT_OS_AMIGA)
+ #define LJ_TARGET_POSIX		(LUAJIT_OS > LUAJIT_OS_WINDOWS)
+ #define LJ_TARGET_DLOPEN	LJ_TARGET_POSIX
+ 
++#if defined(__amigaos4__)
++/* AmigaOS 4 uses its own library system; dlopen/dlsym are not available. */
++#undef  LJ_TARGET_DLOPEN
++#define LJ_TARGET_DLOPEN	0
++#endif
++
+ #if (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || LUAJIT_TARGET_IPHONE
+ #define LJ_TARGET_IOS		1
+ #else
+@@ -630,7 +642,7 @@
+ 
+ #if defined(LUAJIT_DISABLE_PROFILE)
+ #define LJ_HASPROFILE		0
+-#elif LJ_TARGET_POSIX
++#elif LJ_TARGET_POSIX && !LJ_TARGET_AMIGA
+ #define LJ_HASPROFILE		1
+ #define LJ_PROFILE_SIGPROF	1
+ #elif LJ_TARGET_PS3
+@@ -685,7 +697,7 @@
+ #endif
+ 
+ /* Various workarounds for embedded operating systems or weak C runtimes. */
+-#if defined(__ANDROID__) || defined(__symbian__) || LJ_TARGET_XBOX360 || LJ_TARGET_WINDOWS
++#if defined(__ANDROID__) || defined(__symbian__) || LJ_TARGET_XBOX360 || LJ_TARGET_WINDOWS || LJ_TARGET_AMIGA
+ #define LUAJIT_NO_LOG2
+ #endif
+ #if LJ_TARGET_CONSOLE || (LJ_TARGET_IOS && __IPHONE_OS_VERSION_MIN_REQUIRED >= __IPHONE_8_0)
+@@ -710,7 +722,7 @@
+ #endif
+ #endif
+ 
+-#if defined(LUAJIT_NO_UNWIND) || __GNU_COMPACT_EH__ || defined(__symbian__) || LJ_TARGET_IOS || LJ_TARGET_PS3 || LJ_TARGET_PS4 || LJ_TARGET_PS5
++#if defined(LUAJIT_NO_UNWIND) || __GNU_COMPACT_EH__ || defined(__symbian__) || LJ_TARGET_IOS || LJ_TARGET_PS3 || LJ_TARGET_PS4 || LJ_TARGET_PS5 || LJ_TARGET_AMIGA
+ #define LJ_NO_UNWIND		1
+ #endif
+ 
+diff -ruN -x '*.orig' -x '*.rej' -x '*.o' luajit-2.1/src/lj_ccallback.c luajit-2.1-new/src/lj_ccallback.c
+--- luajit-2.1/src/lj_ccallback.c	2026-11-20 00:14:08.973251427 +0000
++++ luajit-2.1/src/lj_ccallback.c	2026-11-20 00:14:09.122252137 +0000
+@@ -274,11 +274,18 @@
+ 
+ #elif LJ_TARGET_POSIX
+ 
++#if defined(__amigaos4__) && defined(__NEWLIB__)
++#include "lj_amiga_mmap.h"
++#else
+ #include <sys/mman.h>
++#endif
+ #ifndef MAP_ANONYMOUS
+ #define MAP_ANONYMOUS   MAP_ANON
+ #endif
+-#ifdef PROT_MPROTECT
++#if defined(__amigaos4__)
++/* Exec permission must be requested at allocation time (MEMF_EXECUTABLE). */
++#define CCPROT_CREATE	PROT_EXEC
++#elif defined(PROT_MPROTECT)
+ #define CCPROT_CREATE	(PROT_MPROTECT(PROT_EXEC))
+ #else
+ #define CCPROT_CREATE	0
+diff -ruN -x '*.orig' -x '*.rej' -x '*.o' luajit-2.1/src/lj_mcode.c luajit-2.1-new/src/lj_mcode.c
+--- luajit-2.1/src/lj_mcode.c	2026-11-20 00:14:08.984251479 +0000
++++ luajit-2.1/src/lj_mcode.c	2026-11-20 00:14:09.139252218 +0000
+@@ -107,11 +107,16 @@
+ 
+ #elif LJ_TARGET_POSIX
+ 
++#if defined(__amigaos4__) && defined(__NEWLIB__)
++/* newlib has no sys/mman.h; use the in-port shim backed by exec APIs.  */
++/* Ref: lj_amiga_mmap.c, /opt/autodocs/ppc-amigaos/Documentation/AutoDocs/exec.doc */
++#include "lj_amiga_mmap.h"
++#else
+ #include <sys/mman.h>
+-
+ #ifndef MAP_ANONYMOUS
+ #define MAP_ANONYMOUS	MAP_ANON
+ #endif
++#endif
+ 
+ /* Check for macOS hardened runtime. */
+ #if defined(LUAJIT_ENABLE_OSX_HRT) && LUAJIT_SECURITY_MCODE != 0 && defined(MAP_JIT) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 110000
+@@ -132,6 +137,16 @@
+ #define MCPROT_CREATE	0
+ #endif
+ 
++#if defined(__amigaos4__)
++/* Both clib4 and the newlib shim require PROT_EXEC at mmap() time to
++** place JIT memory in the MEMF_EXECUTABLE pool. Without this, a later
++** mprotect(PROT_EXEC) returns EACCES and the JIT cannot run.
++** Ref: exec/memory.h - MEMF_EXECUTABLE
++**      /opt/autodocs/ppc-amigaos/Documentation/AutoDocs/exec.doc       */
++#undef  MCPROT_CREATE
++#define MCPROT_CREATE	PROT_EXEC
++#endif
++
+ static void *mcode_alloc_at(uintptr_t hint, size_t sz, int prot)
+ {
+   void *p = mmap((void *)hint, sz, prot|MCPROT_CREATE, MAP_PRIVATE|MAP_ANONYMOUS|MCMAP_CREATE, -1, 0);
+diff -ruN -x '*.orig' -x '*.rej' -x '*.o' luajit-2.1/src/lj_prng.c luajit-2.1-new/src/lj_prng.c
+--- luajit-2.1/src/lj_prng.c	2026-11-20 00:14:08.989251503 +0000
++++ luajit-2.1/src/lj_prng.c	2026-11-20 00:14:09.151252276 +0000
+@@ -106,6 +106,14 @@
+ static PRGR libfunc_rgr;
+ #endif
+ 
++#elif LJ_TARGET_AMIGA
++
++#if defined(__amigaos4__)
++/* Open("RANDOM:", MODE_OLDFILE) seeds the PRNG from the OS entropy source.
++** Ref: /opt/autodocs/ppc-amigaos/Documentation/AutoDocs/dos.doc - Open, Read, Close */
++#include <proto/dos.h>    /* Open, Read, Close, BPTR, MODE_OLDFILE */
++#endif
++
+ #elif LJ_TARGET_POSIX
+ 
+ #if LJ_TARGET_LINUX
+@@ -203,6 +211,20 @@
+   if (libfunc_rgr(rs->u, (ULONG)sizeof(rs->u)))
+     goto ok;
+ 
++#elif LJ_TARGET_AMIGA
++#if defined(__amigaos4__)
++  {
++    BPTR fh = Open("RANDOM:", MODE_OLDFILE);
++    if (fh != 0) {
++      if (Read(fh, rs->u, (LONG)sizeof(rs->u)) == (LONG)sizeof(rs->u)) {
++        Close(fh);
++        goto ok;
++      }
++      Close(fh);
++    }
++  }
++#endif
++
+ #elif LJ_TARGET_POSIX
+ 
+ #if LJ_TARGET_LINUX && defined(SYS_getrandom)
+diff -ruN -x '*.orig' -x '*.rej' -x '*.o' luajit-2.1/src/luaconf.h luajit-2.1-new/src/luaconf.h
+--- luajit-2.1/src/luaconf.h	2026-11-20 00:14:08.997251542 +0000
++++ luajit-2.1/src/luaconf.h	2026-11-20 00:14:09.188252452 +0000
+@@ -23,6 +23,18 @@
+   ".\\?.lua;" LUA_LDIR"?.lua;" LUA_LDIR"?\\init.lua;"
+ #define LUA_CPATH_DEFAULT \
+   ".\\?.dll;" LUA_CDIR"?.dll;" LUA_CDIR"loadall.dll"
++#elif defined(__amigaos4__)
++/*
++** AmigaOS 4: PROGDIR: expands to the directory containing the running
++** executable. Dynamic C modules are not supported (LJ_TARGET_DLOPEN=0),
++** so LUA_CPATH_DEFAULT is empty.
++*/
++#define LUA_DIRSEP	"/"
++#define LUA_LDIR	"PROGDIR:lua/"
++#define LUA_CDIR	"PROGDIR:"
++#define LUA_PATH_DEFAULT \
++  "./?.lua;" LUA_LDIR "?.lua;" LUA_LDIR "?/init.lua"
++#define LUA_CPATH_DEFAULT	""
+ #else
+ /*
+ ** Note to distribution maintainers: do NOT patch the following lines!
+diff -ruN -x '*.orig' -x '*.rej' -x '*.o' luajit-2.1/src/luajit.c luajit-2.1-new/src/luajit.c
+--- luajit-2.1/src/luajit.c	2026-11-20 00:14:08.997251542 +0000
++++ luajit-2.1/src/luajit.c	2026-11-20 00:14:09.190252462 +0000
+@@ -36,7 +36,7 @@
+ #if !LJ_TARGET_CONSOLE
+ #include <signal.h>
+ 
+-#if LJ_TARGET_POSIX
++#if LJ_TARGET_POSIX && !LJ_TARGET_AMIGA  /* newlib lacks sigaction */
+ /* Improve signal handling on POSIX. Try CTRL-C on: luajit -e 'io.read()' */
+ static void signal_set(int sig, void (*h)(int))
+ {
+diff -ruN -x '*.orig' -x '*.rej' -x '*.o' luajit-2.1/src/Makefile luajit-2.1-new/src/Makefile
+--- luajit-2.1/src/Makefile	2026-11-20 00:14:08.952453306 +0000
++++ luajit-2.1/src/Makefile	2026-11-20 00:14:09.211252562 +0000
+@@ -345,7 +345,9 @@
+   endif
+   ifneq (SunOS,$(TARGET_SYS))
+     ifneq (PS3,$(TARGET_SYS))
+-      TARGET_XLDFLAGS+= -Wl,-E
++      ifneq (AmigaOS,$(TARGET_SYS))
++        TARGET_XLDFLAGS+= -Wl,-E
++      endif
+     endif
+   endif
+   ifeq (Linux,$(TARGET_SYS))
+@@ -374,11 +376,15 @@
+   ifeq (iOS,$(TARGET_SYS))
+     HOST_XCFLAGS+= -DLUAJIT_OS=LUAJIT_OS_OSX -DLUAJIT_TARGET_IPHONE=1
+   else
++  ifeq (AmigaOS,$(TARGET_SYS))
++    HOST_XCFLAGS+= -DLUAJIT_OS=LUAJIT_OS_AMIGA
++  else
+     HOST_XCFLAGS+= -DLUAJIT_OS=LUAJIT_OS_OTHER
+   endif
+   endif
+   endif
+   endif
++  endif
+ endif
+ 
+ ifneq (,$(CCDEBUG))
+@@ -529,6 +535,11 @@
+ 	  lj_lib.o lj_alloc.o lib_aux.o \
+ 	  $(LJLIB_O) lib_init.o
+ 
++ifeq (AmigaOS,$(TARGET_SYS))
++  BUILDMODE= static
++  LJCORE_O+= lj_amiga_mmap.o
++endif
++
+ LJVMCORE_O= $(LJVM_O) $(LJCORE_O)
+ LJVMCORE_DYNO= $(LJVMCORE_O:.o=_dyn.o)
+ 

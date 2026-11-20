@@ -1,0 +1,5 @@
+print("jit status", jit.status())
+local ok, e = pcall(function() local ffi=require("ffi"); ffi.cdef("int abs(int)"); return ffi.C.abs(-3) end)
+print("ffi.C.abs", ok, e)
+local s=0; for i=1,1e6 do s=s+i end; print(s)
+print(package.path)
