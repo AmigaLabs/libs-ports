@@ -1,0 +1,20 @@
+[binaries]
+c = 'ppc-amigaos-gcc'
+cpp = 'ppc-amigaos-g++'
+ar = 'ppc-amigaos-ar'
+ranlib = 'ppc-amigaos-ranlib'
+strip = 'ppc-amigaos-strip'
+pkgconfig = 'pkg-config'
+
+[host_machine]
+system = 'amigaos'
+cpu_family = 'ppc'
+cpu = 'ppc'
+endian = 'big'
+
+[built-in options]
+c_args = ['-mcrt=clib4', '-athread=native', '-O2', '-Wno-error=missing-include-dirs']
+c_link_args = ['-mcrt=clib4', '-athread=native']
+
+[properties]
+needs_exe_wrapper = true
