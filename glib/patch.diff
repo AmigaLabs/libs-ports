@@ -1,7 +1,869 @@
-diff -ruN gA/glib-2.80.4/glib/gbacktrace.c gB/glib-2.80.4/glib/gbacktrace.c
+diff --git glib-2.80.4/gio/gapplicationcommandline.c glib-2.80.4/gio/gapplicationcommandline.c
+index b3a6d00..ec4b9bc 100644
+--- glib-2.80.4/gio/gapplicationcommandline.c
++++ glib-2.80.4/gio/gapplicationcommandline.c
+@@ -33,6 +33,11 @@
+ #include "gunixinputstream.h"
+ #endif
+ 
++#ifdef __amigaos__
++#include <unistd.h>
++#undef environ /* clib4: #define environ (*__environ()) */
++#endif
++
+ #ifdef G_OS_WIN32
+ #include <windows.h>
+ #undef environ
+diff --git glib-2.80.4/gio/gfile.c glib-2.80.4/gio/gfile.c
+index c084d75..92525ee 100644
+--- glib-2.80.4/gio/gfile.c
++++ glib-2.80.4/gio/gfile.c
+@@ -7474,6 +7474,12 @@ new_for_cmdline_arg (const gchar *arg,
+   GFile *file;
+   char *filename;
+ 
++#ifdef __amigaos4__
++  /* "sftp://host/x" is a URI, though "sftp:" alone would be a volume */
++  if (has_valid_scheme (arg) && strncmp (arg + strcspn (arg, ":"), "://", 3) == 0)
++    return g_file_new_for_uri (arg);
++#endif
++
+   if (g_path_is_absolute (arg))
+     return g_file_new_for_path (arg);
+ 
+diff --git glib-2.80.4/gio/giomodule.c glib-2.80.4/gio/giomodule.c
+index 1e14955..77d3cde 100644
+--- glib-2.80.4/gio/giomodule.c
++++ glib-2.80.4/gio/giomodule.c
+@@ -1313,7 +1313,12 @@ _g_io_modules_ensure_loaded (void)
+ 	  gchar **paths;
+ 	  int i;
+ 
++#ifdef __amigaos__
++	  /* clib4-style list: translate each entry (design note in glib/gamigapath.c) */
++	  paths = g_amiga_search_path_split (module_path, NULL);
++#else
+ 	  paths = g_strsplit (module_path, G_SEARCHPATH_SEPARATOR_S, 0);
++#endif
+ 
+ 	  for (i = 0; paths[i] != NULL; i++)
+ 	    {
+diff --git glib-2.80.4/gio/glocalfile.c glib-2.80.4/gio/glocalfile.c
+index 56ee5e5..24612e4 100644
+--- glib-2.80.4/gio/glocalfile.c
++++ glib-2.80.4/gio/glocalfile.c
+@@ -1628,6 +1628,20 @@ expand_symlinks (const char *path,
+   return target;
+ }
+ 
++/* The top of a path walk: "/", and on AmigaOS also a volume root such as
++ * "SYS:" or "T:", whose dirname is itself (there is no "/" above it). */
++static gboolean
++is_path_root (const char *path)
++{
++#ifdef __amigaos4__
++  const char *colon = strchr (path, ':');
++
++  if (colon != NULL && colon[1] == '\0')
++    return TRUE;
++#endif
++  return g_strcmp0 (path, "/") == 0;
++}
++
+ static char *
+ get_parent (const char *path,
+             dev_t      *parent_dev)
+@@ -1663,7 +1677,7 @@ expand_all_symlinks (const char *path)
+   if (parent == NULL)
+     return NULL;
+ 
+-  if (g_strcmp0 (parent, "/") != 0)
++  if (!is_path_root (parent))
+     {
+       parent_expanded = expand_all_symlinks (parent);
+       basename = g_path_get_basename (path);
+@@ -1698,7 +1712,7 @@ find_mountpoint_for (const char *file,
+ 
+   dir_dev = dev;
+ 
+-  while (g_strcmp0 (dir, "/") != 0)
++  while (!is_path_root (dir))
+     {
+       parent = get_parent (dir, &parent_dev);
+       if (parent == NULL)
+@@ -2424,6 +2438,22 @@ g_local_file_make_directory (GFile         *file,
+ }
+ 
+ #ifdef HAVE_SYMLINK
++#ifdef __amigaos4__
++/* AmigaOS: creating a directory or a soft link whose parent is a plain file
++ * on RAM: corrupts the RAM disk and crashes the system (DSI in the kernel).
++ * TRUE when the parent of @path exists and is not a directory. */
++static gboolean
++amiga_parent_is_file (const char *path)
++{
++  gchar *dir = g_path_get_dirname (path);
++  GStatBuf st;
++  gboolean is_file = (g_stat (dir, &st) == 0 && !S_ISDIR (st.st_mode));
++
++  g_free (dir);
++  return is_file;
++}
++#endif
++
+ static gboolean
+ g_local_file_make_symbolic_link (GFile         *file,
+ 				 const char    *symlink_value,
+@@ -2431,8 +2461,18 @@ g_local_file_make_symbolic_link (GFile         *file,
+ 				 GError       **error)
+ {
+   GLocalFile *local = G_LOCAL_FILE (file);
+-  
+-  if (symlink (symlink_value, local->filename) == -1)
++  int ret;
++
++#ifdef __amigaos4__
++  if (amiga_parent_is_file (local->filename))
++    {
++      ret = -1;
++      errno = ENOTDIR;
++    }
++  else
++#endif
++  ret = symlink (symlink_value, local->filename);
++  if (ret == -1)
+     {
+       int errsv = errno;
+ 
+@@ -2687,6 +2727,11 @@ g_local_file_monitor_file (GFile             *file,
+   return g_local_file_monitor_new_for_path (local_file->filename, FALSE, flags, error);
+ }
+ 
++/* clib4 has no fstatat() on a directory fd: walk by path on AmigaOS */
++#if defined (AT_FDCWD) && !defined (__amigaos4__)
++#define MEASURE_USE_AT
++#endif
++
+ /* Here is the GLocalFile implementation of g_file_measure_disk_usage().
+  *
+  * If available, we use fopenat() in preference to filenames for
+@@ -2722,7 +2767,7 @@ g_local_file_measure_size_error (GFileMeasureFlags   flags,
+       if (!error)
+         return FALSE;
+ 
+-#ifdef AT_FDCWD
++#ifdef MEASURE_USE_AT
+       /* If using openat() we need to rebuild the filename for the message */
+       filename = g_string_new (name->data);
+       for (node = name->next; node; node = node->next)
+@@ -2827,7 +2872,7 @@ g_local_file_measure_size_of_file (gint           parent_fd,
+   if (g_cancellable_set_error_if_cancelled (state->cancellable, error))
+     return FALSE;
+ 
+-#if defined (AT_FDCWD)
++#ifdef MEASURE_USE_AT
+   if (g_local_file_fstatat (parent_fd, name->data, AT_SYMLINK_NOFOLLOW,
+                             G_LOCAL_FILE_STAT_FIELD_BASIC_STATS,
+                             G_LOCAL_FILE_STAT_FIELD_ALL & (~G_LOCAL_FILE_STAT_FIELD_ATIME),
+@@ -2916,14 +2961,14 @@ g_local_file_measure_size_of_file (gint           parent_fd,
+   if (S_ISDIR (_g_stat_mode (&buf)))
+     {
+       int dir_fd = -1;
+-#ifdef AT_FDCWD
++#ifdef MEASURE_USE_AT
+       int errsv;
+ #endif
+ 
+       if (g_cancellable_set_error_if_cancelled (state->cancellable, error))
+         return FALSE;
+ 
+-#ifdef AT_FDCWD
++#ifdef MEASURE_USE_AT
+ #ifdef HAVE_OPEN_O_DIRECTORY
+       dir_fd = openat (parent_fd, name->data, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+ #else
+@@ -2952,7 +2997,7 @@ g_local_file_measure_size_of_contents (gint           fd,
+   GDir *dir;
+   gint saved_errno;
+ 
+-#ifdef AT_FDCWD
++#ifdef MEASURE_USE_AT
+   {
+     /* If this fails, we want to preserve the errno from fdopendir() */
+     DIR *dirp;
+@@ -2968,7 +3013,7 @@ g_local_file_measure_size_of_contents (gint           fd,
+ 
+   if (dir == NULL)
+     {
+-#ifdef AT_FDCWD
++#ifdef MEASURE_USE_AT
+       close (fd);
+ #endif
+ 
+@@ -2980,7 +3025,7 @@ g_local_file_measure_size_of_contents (gint           fd,
+       GSList node;
+ 
+       node.next = dir_name;
+-#ifdef AT_FDCWD
++#ifdef MEASURE_USE_AT
+       node.data = (gchar *) name;
+ #else
+       node.data = g_build_filename (dir_name->data, name, NULL);
+@@ -2988,7 +3033,7 @@ g_local_file_measure_size_of_contents (gint           fd,
+ 
+       success = g_local_file_measure_size_of_file (fd, &node, state, error);
+ 
+-#ifndef AT_FDCWD
++#ifndef MEASURE_USE_AT
+       g_free (node.data);
+ #endif
+     }
+@@ -3019,7 +3064,7 @@ g_local_file_measure_disk_usage (GFile                         *file,
+   state.progress_callback = progress_callback;
+   state.progress_data = progress_data;
+ 
+-#ifdef AT_FDCWD
++#ifdef MEASURE_USE_AT
+   root_fd = AT_FDCWD;
+ #endif
+ 
+diff --git glib-2.80.4/gio/glocalfileinfo.h glib-2.80.4/gio/glocalfileinfo.h
+index b098b19..c140235 100644
+--- glib-2.80.4/gio/glocalfileinfo.h
++++ glib-2.80.4/gio/glocalfileinfo.h
+@@ -239,7 +239,13 @@ g_local_file_fstatat (int                  fd,
+       return -1;
+     }
+ 
+-#if !defined(G_OS_WIN32) && defined(AT_FDCWD)
++#if defined(__amigaos__)
++  /* clib4 has no fstatat(): only AT_FDCWD or absolute paths */
++  if (fd == AT_FDCWD || (path != NULL && strchr (path, ':') != NULL))
++    return (flags & AT_SYMLINK_NOFOLLOW) ? lstat (path, stat_buf) : stat (path, stat_buf);
++  errno = ENOSYS;
++  return -1;
++#elif !defined(G_OS_WIN32) && defined(AT_FDCWD)
+   return fstatat (fd, path, stat_buf, flags);
+ #else
+   /* Currently not supported on Windows or macOS < 10.10 */
+diff --git glib-2.80.4/gio/glocalfileoutputstream.c glib-2.80.4/gio/glocalfileoutputstream.c
+index 6875811..cdebe62 100644
+--- glib-2.80.4/gio/glocalfileoutputstream.c
++++ glib-2.80.4/gio/glocalfileoutputstream.c
+@@ -871,7 +871,7 @@ handle_overwrite_open (const char    *filename,
+   
+   /* Some systems have O_NOFOLLOW, which lets us avoid some races
+    * when finding out if the file we opened was a symlink */
+-#ifdef O_NOFOLLOW
++#if defined (O_NOFOLLOW) && !defined (__amigaos4__) /* clib4 ignores O_NOFOLLOW */
+   is_symlink = FALSE;
+   fd = g_open (filename, open_flags | O_NOFOLLOW, mode);
+   errsv = errno;
+@@ -1285,6 +1285,15 @@ _g_local_file_output_stream_replace (const char        *filename,
+     open_flags |= O_RDWR;
+   else
+     open_flags |= O_WRONLY;
++#ifdef __amigaos4__
++  /* clib4 follows a symlink on O_CREAT | O_EXCL (POSIX: EEXIST) */
++  if (g_file_test (filename, G_FILE_TEST_IS_SYMLINK))
++    {
++      fd = -1;
++      errno = EEXIST;
++    }
++  else
++#endif
+   fd = g_open (filename, open_flags, mode);
+ 
+   if (fd == -1 && errno == EEXIST)
+diff --git glib-2.80.4/gio/gresource.c glib-2.80.4/gio/gresource.c
+index 8ce00d4..ac11a66 100644
+--- glib-2.80.4/gio/gresource.c
++++ glib-2.80.4/gio/gresource.c
+@@ -405,6 +405,29 @@ g_resource_find_overlay (const gchar    *path,
+                   continue;
+                 }
+ 
++#ifdef __amigaos__
++              /* the file system path is a clib4-style list entry: translate
++               * it (design note in glib/gamigapath.c) */
++              {
++                gchar *fs = g_amiga_path_from_search_path_entry (eq + 1);
++                gchar *translated;
++
++                if (fs == NULL || !g_amiga_path_is_absolute (fs))
++                  {
++                    g_critical ("G_RESOURCE_OVERLAYS segment '%s' does not have an absolute path after '='.  Ignoring", part);
++                    g_free (fs);
++                    g_free (part);
++                    continue;
++                  }
++
++                translated = g_strdup_printf ("%.*s=%s", (int) (eq - part), part, fs);
++                g_free (fs);
++                g_free (part);
++                part = translated;
++                eq = strchr (part, '=');
++              }
++#endif
++
+               if (part[0] != '/')
+                 {
+                   g_critical ("G_RESOURCE_OVERLAYS segment '%s' lacks leading '/'.  Ignoring.", part);
+@@ -488,10 +511,20 @@ g_resource_find_overlay (const gchar    *path,
+        *
+        *    dst + remaining_path + nul
+        */
++#ifdef __amigaos__
++      /* dst is an AmigaOS path ("Work:" or "Work:x"): plain concatenation
++       * would give "Work:/icons", the parent of the root */
++      if (path[src_len] == '\0')
++        candidate = g_strdup (dst);
++      else
++        candidate = g_amiga_path_join (dst, path + src_len + 1);
++      (void) dst_len;
++#else
+       candidate = g_malloc (dst_len + (path_len - src_len) + 1);
+       memcpy (candidate, dst, dst_len);
+       memcpy (candidate + dst_len, path + src_len, path_len - src_len);
+       candidate[dst_len + (path_len - src_len)] = '\0';
++#endif
+ 
+       /* No matter what, 'r' is what we need, including the case where
+        * we are trying to enumerate a directory.
+diff --git glib-2.80.4/gio/gsettingsschema.c glib-2.80.4/gio/gsettingsschema.c
+index b191865..68280c1 100644
+--- glib-2.80.4/gio/gsettingsschema.c
++++ glib-2.80.4/gio/gsettingsschema.c
+@@ -360,7 +360,12 @@ initialise_schema_sources (void)
+        * allow reading privileged files. */
+       if (!is_setuid && (path = g_getenv ("GSETTINGS_SCHEMA_DIR")) != NULL)
+         {
++#ifdef __amigaos__
++          /* clib4-style list: translate each entry (design note in glib/gamigapath.c) */
++          extra_schema_dirs = g_amiga_search_path_split (path, NULL);
++#else
+           extra_schema_dirs = g_strsplit (path, G_SEARCHPATH_SEPARATOR_S, 0);
++#endif
+           for (i = 0; extra_schema_dirs[i]; i++);
+ 
+           while (i--)
+diff --git glib-2.80.4/gio/gsocket.c glib-2.80.4/gio/gsocket.c
+index c2ddade..e0c1b8e 100644
+--- glib-2.80.4/gio/gsocket.c
++++ glib-2.80.4/gio/gsocket.c
+@@ -82,6 +82,15 @@
+ #include "giowin32-afunix.h"
+ #endif
+ 
++#if defined (__amigaos4__) && SOMAXCONN < 128
++/* clib4 defines SOMAXCONN as 5, below the property's own default of 10,
++ * which made the property spec invalid (a CRITICAL in every GSocket user).
++ * The TCP/IP stack limits the backlog it accepts itself. */
++#define G_SOCKET_LISTEN_BACKLOG_MAX 128
++#else
++#define G_SOCKET_LISTEN_BACKLOG_MAX SOMAXCONN
++#endif
++
+ /**
+  * GSocket:
+  *
+@@ -1056,7 +1065,7 @@ g_socket_class_init (GSocketClass *klass)
+   g_object_class_install_property (gobject_class, PROP_LISTEN_BACKLOG,
+ 				   g_param_spec_int ("listen-backlog", NULL, NULL,
+ 						     0,
+-						     SOMAXCONN,
++						     G_SOCKET_LISTEN_BACKLOG_MAX,
+ 						     10,
+ 						     G_PARAM_READWRITE |
+                                                      G_PARAM_STATIC_STRINGS));
+diff --git glib-2.80.4/gio/gtestdbus.c glib-2.80.4/gio/gtestdbus.c
+index 29727e2..424a692 100644
+--- glib-2.80.4/gio/gtestdbus.c
++++ glib-2.80.4/gio/gtestdbus.c
+@@ -262,7 +262,12 @@ watcher_init (void)
+       fflush (stdout);
+       fflush (stderr);
+ 
++#ifdef __amigaos__
++      errno = ENOSYS;
++      switch (-1)
++#else
+       switch (fork ())
++#endif
+         {
+         case -1:
+           errsv = errno;
+diff --git glib-2.80.4/gio/gunixmounts.c glib-2.80.4/gio/gunixmounts.c
+index 6df9844..64c1c8f 100644
+--- glib-2.80.4/gio/gunixmounts.c
++++ glib-2.80.4/gio/gunixmounts.c
+@@ -962,6 +962,49 @@ _g_get_unix_mounts (void)
+   return return_list;
+ }
+ 
++/* AmigaOS 4 {{{2 */
++#elif defined (__amigaos__)
++
++#include <proto/dos.h>
++
++static char *
++get_mtab_monitor_file (void)
++{
++  /* No mount table file: volumes come from the DOS list */
++  return NULL;
++}
++
++/* Every mounted DOS volume is a mount, at "Name:". The names are copied
++ * while the DOS list is locked; nothing else is called under that lock. */
++static GList *
++_g_get_unix_mounts (void)
++{
++  GPtrArray *names = g_ptr_array_new_with_free_func (g_free);
++  struct DosList *dl;
++  GList *return_list = NULL;
++  guint i;
++
++  dl = IDOS->LockDosList (LDF_VOLUMES | LDF_READ);
++  while ((dl = IDOS->NextDosEntry (dl, LDF_VOLUMES)) != NULL)
++    {
++      const unsigned char *bname = BADDR (dl->dol_Name);
++      if (bname != NULL && bname[0] > 0)
++        g_ptr_array_add (names, g_strdup_printf ("%.*s:", (int) bname[0], (const char *) bname + 1));
++    }
++  IDOS->UnLockDosList (LDF_VOLUMES | LDF_READ);
++
++  for (i = 0; i < names->len; i++)
++    {
++      const char *path = g_ptr_array_index (names, i);
++      return_list = g_list_prepend (return_list,
++                                    create_unix_mount_entry (path, path, NULL, "amigados",
++                                                             NULL, FALSE));
++    }
++  g_ptr_array_unref (names);
++
++  return g_list_reverse (return_list);
++}
++
+ /* QNX {{{2 */
+ #elif defined (HAVE_QNX)
+ 
+@@ -1511,6 +1554,17 @@ _g_get_unix_mount_points (void)
+   return _g_get_unix_mounts ();
+ }
+ 
++/* AmigaOS 4 {{{2 */
++#elif defined (__amigaos__)
++
++static GList *
++_g_get_unix_mount_points (void)
++{
++  /* AmigaOS has no fstab: there are no configured mount points, the
++   * mounted DOS volumes come from _g_get_unix_mounts() */
++  return NULL;
++}
++
+ /* Common code {{{2 */
+ #else
+ #error No g_get_mount_table() implementation for system
+@@ -3023,6 +3077,12 @@ g_unix_mount_guess_should_display (GUnixMountEntry *mount_entry)
+   /* Never display internal mountpoints */
+   if (g_unix_mount_is_system_internal (mount_entry))
+     return FALSE;
++
++#ifdef __amigaos__
++  /* DOS volumes ("Name:") are what the user works with */
++  if (mount_entry->mount_path != NULL && g_str_has_suffix (mount_entry->mount_path, ":"))
++    return TRUE;
++#endif
+   
+   /* Only display things in /media (which are generally user mountable)
+      and home dir (fuse stuff) and /run/media/$USER */
+diff --git glib-2.80.4/gio/tests/gsubprocess.c glib-2.80.4/gio/tests/gsubprocess.c
+index 5baff93..b71945f 100644
+--- glib-2.80.4/gio/tests/gsubprocess.c
++++ glib-2.80.4/gio/tests/gsubprocess.c
+@@ -186,7 +186,17 @@ test_search_path_from_envp (void)
+   path = g_test_get_dir (G_TEST_BUILT);
+ 
+   launcher = g_subprocess_launcher_new (G_SUBPROCESS_FLAGS_SEARCH_PATH_FROM_ENVP);
++#ifdef __amigaos__
++  {
++    /* a path list holds Unix-style entries on AmigaOS (glib/gamigapath.c) */
++    gchar *entry = g_amiga_path_to_search_path_entry (path);
++
++    g_subprocess_launcher_setenv (launcher, "PATH", entry, TRUE);
++    g_free (entry);
++  }
++#else
+   g_subprocess_launcher_setenv (launcher, "PATH", path, TRUE);
++#endif
+ 
+   proc = g_subprocess_launcher_spawn (launcher, error, TESTPROG, "exit1", NULL);
+   g_assert_no_error (local_error);
+diff --git glib-2.80.4/gio/tests/testfilemonitor.c glib-2.80.4/gio/tests/testfilemonitor.c
+index 52a5302..211550a 100644
+--- glib-2.80.4/gio/tests/testfilemonitor.c
++++ glib-2.80.4/gio/tests/testfilemonitor.c
+@@ -10,6 +10,12 @@ skip_win32 (void)
+ #ifdef G_OS_WIN32
+   g_test_skip ("FIXME, test is broken on win32");
+   return TRUE;
++#elif defined (__amigaos4__)
++  /* No native file monitor backend on AmigaOS yet (dos.library
++   * StartNotify() could be one): GIO polls, which reports neither renames
++   * nor the event order these inotify/kqueue tests expect. */
++  g_test_skip ("No native file monitor on AmigaOS (polling only)");
++  return TRUE;
+ #else
+   return FALSE;
+ #endif
+diff --git glib-2.80.4/glib/docs.c glib-2.80.4/glib/docs.c
+index fa803b4..b901ef1 100644
+--- glib-2.80.4/glib/docs.c
++++ glib-2.80.4/glib/docs.c
+@@ -909,6 +909,11 @@
+  *
+  * The search path separator character.
+  * This is ':' on UNIX machines and ';' under Windows.
++ *
++ * AmigaOS 4 (port design choice): ':' as in clib4, and the entries of a
++ * path list are Unix-style ("/Work/x" for Work:x). Code that splits a list
++ * itself must translate each entry with g_amiga_search_path_split() or
++ * g_amiga_path_from_search_path_entry(); see glib/gamigapath.c.
+  */
+ 
+ /**
+diff --git glib-2.80.4/glib/gamigapath.c glib-2.80.4/glib/gamigapath.c
+new file mode 100644
+index 0000000..6a77561
+--- /dev/null
++++ glib-2.80.4/glib/gamigapath.c
+@@ -0,0 +1,320 @@
++/* GLIB - Library of useful routines for C programming
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * AmigaOS 4: path lists (search paths).
++ *
++ * DESIGN CHOICE (AmigaOS port): path lists keep clib4's convention.
++ *
++ * A path list is a string of several paths, such as $PATH, $XDG_DATA_DIRS,
++ * $XDG_CONFIG_DIRS, $GSETTINGS_SCHEMA_DIR, $GIO_EXTRA_MODULES or the file
++ * system side of $G_RESOURCE_OVERLAYS. On AmigaOS the separator
++ * G_SEARCHPATH_SEPARATOR stays ':' and the entries of a list are written
++ * Unix-style, as in clib4's own PATH ("/C:.:/APPDIR:/PROGDIR:..."):
++ *
++ *   list entry (Unix-style)     AmigaOS path
++ *   /Work/GIMP/plug-ins         Work:GIMP/plug-ins
++ *   /C                          C:
++ *   . or empty                  "" (the current folder)
++ *   ../x                        /x
++ *
++ * Why: the rest of the port (file names, g_build_filename(), GFile) uses
++ * native AmigaOS paths, and an AmigaOS path holds a ':' itself, so ':'
++ * cannot separate AmigaOS paths. Using ';' instead would disagree with
++ * clib4, whose PATH, execvp() and spawnvpe() use ':' and Unix-style entries,
++ * and with every other clib4 program. So lists stay in clib4's format, and
++ * GLib translates each entry to an AmigaOS path when it takes a list apart.
++ * An entry that already is an AmigaOS path ("Work:x", possible only with
++ * another separator, see $PATH_SEPARATOR) is used as it is.
++ *
++ * CALLERS MUST TAKE THIS INTO ACCOUNT: code that splits a path list with
++ * G_SEARCHPATH_SEPARATOR itself (GTK, GIMP and others do) gets Unix-style
++ * entries, which AmigaOS reads differently ("/Work" is "Work in the parent
++ * folder" there). Such code must use g_amiga_search_path_split() or
++ * g_amiga_path_from_search_path_entry(), and code that builds a list must
++ * use g_amiga_path_to_search_path_entry() for each entry; a single AmigaOS
++ * folder ("T:x") is not a valid list. Two more AmigaOS traps when using the
++ * entries: g_build_filename() collapses "//", which is a parent step here,
++ * and g_path_is_absolute() is TRUE for "/x", which is relative here. Use
++ * g_amiga_path_join() and g_amiga_path_is_absolute() for translated paths.
++ *
++ * Defaults: with $XDG_DATA_DIRS or $XDG_CONFIG_DIRS unset, the Unix
++ * defaults would name volumes "usr:" and "etc:" (AmigaOS then asks for the
++ * missing volume with a requester). DECIDED 2026-12-16: the defaults are
++ * an assign set by the installer, "GTK:" (G_AMIGA_DATA_ASSIGN in gutils.c),
++ * then the program's own drawer: GTK:share and PROGDIR:share, GTK:etc/xdg
++ * and PROGDIR:etc/xdg. GTK: is left out quietly when it is not assigned.
++ */
++
++#include "config.h"
++
++#include <string.h>
++
++#include "gutils.h"
++#include "gmem.h"
++#include "gstrfuncs.h"
++#include "gstring.h"
++#include "genviron.h"
++#include "gmessages.h"
++#include "garray.h"
++#include "gtestutils.h"
++
++/* Index of the ':' ending a volume (device or assign) name, or -1 */
++static gssize
++volume_end (const gchar *path)
++{
++  const gchar *colon = strchr (path, ':');
++  const gchar *slash = strchr (path, '/');
++
++  if (colon != NULL && (slash == NULL || colon < slash))
++    return colon - path;
++  return -1;
++}
++
++/**
++ * g_amiga_path_from_search_path_entry:
++ * @entry: one entry of a path list, Unix-style as in clib4's PATH
++ *
++ * AmigaOS only. Translates one entry of a path list to an AmigaOS path.
++ * The entry is first normalised the Unix way ("." and empty components
++ * dropped, "a/.." removed, ".." above "/" stays at "/"), then "/Vol/a/b"
++ * gives "Vol:a/b", "/Vol" gives "Vol:", "" or "." give "" (the current
++ * folder), and leading ".." components become AmigaOS parent steps ("../x"
++ * gives "/x", "../.." gives "//"). An entry that is already an AmigaOS path
++ * (it has a volume name) is returned unchanged. See the design note at the
++ * top of gamigapath.c.
++ *
++ * Returns: (transfer full) (nullable): the AmigaOS path, or %NULL for "/",
++ *   the Unix root, which has no AmigaOS counterpart
++ */
++gchar *
++g_amiga_path_from_search_path_entry (const gchar *entry)
++{
++  GPtrArray *comps;
++  GString *out;
++  gchar **parts;
++  gboolean absolute;
++  guint i, leading_parents = 0;
++
++  g_return_val_if_fail (entry != NULL, NULL);
++
++  if (volume_end (entry) >= 0)
++    return g_strdup (entry);
++
++  absolute = (entry[0] == '/');
++  parts = g_strsplit (entry, "/", -1);
++  comps = g_ptr_array_new ();
++
++  for (i = 0; parts[i] != NULL; i++)
++    {
++      gchar *c = parts[i];
++
++      if (c[0] == '\0' || strcmp (c, ".") == 0)
++        continue;
++      if (strcmp (c, "..") == 0)
++        {
++          if (comps->len > 0)
++            g_ptr_array_remove_index (comps, comps->len - 1);
++          else if (!absolute)
++            leading_parents++;
++          /* absolute: ".." at the root stays at the root */
++          continue;
++        }
++      g_ptr_array_add (comps, c);
++    }
++
++  if (absolute && comps->len == 0)
++    {
++      g_ptr_array_free (comps, TRUE);
++      g_strfreev (parts);
++      return NULL;  /* "/" */
++    }
++
++  out = g_string_new (NULL);
++  if (absolute)
++    {
++      /* the first component is the volume */
++      g_string_append (out, comps->pdata[0]);
++      g_string_append_c (out, ':');
++      i = 1;
++    }
++  else
++    {
++      /* each leading ".." is one AmigaOS parent step, a "/" each */
++      for (i = 0; i < leading_parents; i++)
++        g_string_append_c (out, '/');
++      i = 0;
++    }
++
++  for (; i < comps->len; i++)
++    {
++      if (out->len > 0 && out->str[out->len - 1] != ':' && out->str[out->len - 1] != '/')
++        g_string_append_c (out, '/');
++      g_string_append (out, comps->pdata[i]);
++    }
++
++  g_ptr_array_free (comps, TRUE);
++  g_strfreev (parts);
++
++  return g_string_free (out, FALSE);
++}
++
++/**
++ * g_amiga_path_join:
++ * @dir: an AmigaOS folder path ("" for the current folder)
++ * @name: an AmigaOS path relative to @dir, or one with a volume name
++ *
++ * AmigaOS only. Joins two AmigaOS paths as dos.library's AddPart() does,
++ * keeping parent steps: "a" and "x" give "a/x", "Vol:" and "x" give
++ * "Vol:x", "/" and "x" give "/x", "a" and "/x" give "a//x"; a @name with a
++ * volume name is returned as it is. Use it instead of g_build_filename()
++ * for paths that may hold parent steps, such as translated path-list
++ * entries: g_build_filename() collapses "//", which on AmigaOS is a step
++ * to the parent.
++ *
++ * Returns: (transfer full): the joined path
++ */
++gchar *
++g_amiga_path_join (const gchar *dir,
++                   const gchar *name)
++{
++  gsize len;
++
++  g_return_val_if_fail (dir != NULL, NULL);
++  g_return_val_if_fail (name != NULL, NULL);
++
++  if (volume_end (name) >= 0 || dir[0] == '\0')
++    return g_strdup (name);
++  if (name[0] == '\0')
++    return g_strdup (dir);
++
++  len = strlen (dir);
++  if (dir[len - 1] == ':' || dir[len - 1] == '/')
++    return g_strconcat (dir, name, NULL);
++  return g_strconcat (dir, "/", name, NULL);
++}
++
++/**
++ * g_amiga_path_is_absolute:
++ * @path: an AmigaOS path
++ *
++ * AmigaOS only. Whether @path names a volume ("Vol:x" or ":x"); a path
++ * starting with "/" is relative there (it starts at the parent folder),
++ * although g_path_is_absolute() says otherwise in this port.
++ *
++ * Returns: %TRUE when @path does not depend on the current folder
++ */
++gboolean
++g_amiga_path_is_absolute (const gchar *path)
++{
++  g_return_val_if_fail (path != NULL, FALSE);
++
++  return volume_end (path) >= 0;
++}
++
++/**
++ * g_amiga_path_to_search_path_entry:
++ * @path: an AmigaOS path
++ *
++ * AmigaOS only. The reverse of g_amiga_path_from_search_path_entry():
++ * "Vol:a/b" gives "/Vol/a/b", "" gives ".", and AmigaOS parent steps
++ * (a leading "/" or "//") become "..". Use it for each entry when building
++ * a path list. See the design note at the top of gamigapath.c.
++ *
++ * Returns: (transfer full) (nullable): the list entry, or %NULL when @path
++ *   starts with a bare ':' (the root of the current volume), which has no
++ *   Unix-style spelling
++ */
++gchar *
++g_amiga_path_to_search_path_entry (const gchar *path)
++{
++  GString *out;
++  gssize v;
++  const gchar *rest;
++  gchar **parts;
++  gsize i, n;
++
++  g_return_val_if_fail (path != NULL, NULL);
++
++  v = volume_end (path);
++  if (v == 0)
++    return NULL;
++
++  out = g_string_new (NULL);
++  if (v > 0)
++    {
++      g_string_append_c (out, '/');
++      g_string_append_len (out, path, v);
++      rest = path + v + 1;
++    }
++  else
++    rest = path;
++
++  /* In an AmigaOS path every empty component between slashes (and a
++   * leading slash) is a step to the parent folder. */
++  parts = g_strsplit (rest, "/", -1);
++  n = g_strv_length (parts);
++  for (i = 0; i < n; i++)
++    {
++      const gchar *c = parts[i];
++
++      if (c[0] == '\0' && i == n - 1)
++        break;  /* a trailing "/" after a name: nothing more */
++      if (out->len > 0)
++        g_string_append_c (out, '/');
++      g_string_append (out, c[0] == '\0' ? ".." : c);
++    }
++  g_strfreev (parts);
++
++  if (out->len == 0)
++    g_string_append_c (out, '.');
++
++  return g_string_free (out, FALSE);
++}
++
++/**
++ * g_amiga_search_path_split:
++ * @search_path: a path list, as in $PATH
++ * @separator: (nullable): the separator, or %NULL (or "") for G_SEARCHPATH_SEPARATOR_S
++ *
++ * AmigaOS only. Splits a path list and translates every entry with
++ * g_amiga_path_from_search_path_entry(); entries without an AmigaOS
++ * counterpart ("/") are left out. An empty entry gives "" (the current
++ * folder), as an empty $PATH entry does; an empty list gives no entries. See the design note at the top
++ * of gamigapath.c.
++ *
++ * Returns: (transfer full): a %NULL-terminated array of AmigaOS paths
++ */
++gchar **
++g_amiga_search_path_split (const gchar *search_path,
++                           const gchar *separator)
++{
++  GPtrArray *out = g_ptr_array_new ();
++  gchar **parts;
++  gsize i;
++
++  g_return_val_if_fail (search_path != NULL, NULL);
++
++  if (separator == NULL || separator[0] == '\0')
++    separator = G_SEARCHPATH_SEPARATOR_S;
++  if (search_path[0] == '\0')
++    {
++      /* an empty list has no entries (as g_strsplit() gives); for $PATH
++       * alone an empty value means the current folder: callers do that */
++      g_ptr_array_add (out, NULL);
++      return (gchar **) g_ptr_array_free (out, FALSE);
++    }
++
++  parts = g_strsplit (search_path, separator, -1);
++  for (i = 0; parts[i] != NULL; i++)
++    {
++      gchar *p = g_amiga_path_from_search_path_entry (parts[i]);
++
++      if (p != NULL)
++        g_ptr_array_add (out, p);
++    }
++  g_strfreev (parts);
++  g_ptr_array_add (out, NULL);
++
++  return (gchar **) g_ptr_array_free (out, FALSE);
++}
+diff --git glib-2.80.4/glib/gbacktrace.c glib-2.80.4/glib/gbacktrace.c
+index 0f81502..1f4a55f 100644
 --- glib-2.80.4/glib/gbacktrace.c
 +++ glib-2.80.4/glib/gbacktrace.c
-@@ -260,7 +260,7 @@
+@@ -260,7 +260,7 @@ g_on_error_query (const gchar *prg_name)
  void
  g_on_error_stack_trace (const gchar *prg_name)
  {
@@ -10,7 +872,7 @@ diff -ruN gA/glib-2.80.4/glib/gbacktrace.c gB/glib-2.80.4/glib/gbacktrace.c
    pid_t pid;
    gchar buf[16];
    const gchar *args[5] = { DEBUGGER, NULL, NULL, NULL, NULL };
-@@ -301,6 +301,8 @@
+@@ -301,6 +301,8 @@ g_on_error_stack_trace (const gchar *prg_name)
        if (WIFEXITED (retval) || WIFSIGNALED (retval))
          break;
      }
@@ -19,7 +881,7 @@ diff -ruN gA/glib-2.80.4/glib/gbacktrace.c gB/glib-2.80.4/glib/gbacktrace.c
  #else
    if (IsDebuggerPresent ())
      G_BREAKPOINT ();
-@@ -379,6 +381,7 @@
+@@ -379,6 +381,7 @@ checked_dup (int fd)
    return new_fd;
  }
  
@@ -27,17 +889,18 @@ diff -ruN gA/glib-2.80.4/glib/gbacktrace.c gB/glib-2.80.4/glib/gbacktrace.c
  static void
  stack_trace (const char * const *args)
  {
-@@ -525,5 +528,6 @@
+@@ -525,5 +528,6 @@ stack_trace (const char * const *args)
    close (out_fd[1]);
    _exit (0);
  }
 +#endif /* !__amigaos__ */
  
  #endif /* !G_OS_WIN32 */
-diff -ruN gA/glib-2.80.4/glib/gcharset.c gB/glib-2.80.4/glib/gcharset.c
+diff --git glib-2.80.4/glib/gcharset.c glib-2.80.4/glib/gcharset.c
+index 040b499..389812e 100644
 --- glib-2.80.4/glib/gcharset.c
 +++ glib-2.80.4/glib/gcharset.c
-@@ -286,7 +286,7 @@
+@@ -286,7 +286,7 @@ _g_get_ctype_charset (const char **charset)
    if (!cache)
      cache = g_private_set_alloc0 (&cache_private, sizeof (GCharsetCache));
  
@@ -46,7 +909,8 @@ diff -ruN gA/glib-2.80.4/glib/gcharset.c gB/glib-2.80.4/glib/gcharset.c
    raw = nl_langinfo (CODESET);
  #else
    G_LOCK (aliases);
-diff -ruN gA/glib-2.80.4/glib/gconvert.c gB/glib-2.80.4/glib/gconvert.c
+diff --git glib-2.80.4/glib/gconvert.c glib-2.80.4/glib/gconvert.c
+index e7c222f..8de811c 100644
 --- glib-2.80.4/glib/gconvert.c
 +++ glib-2.80.4/glib/gconvert.c
 @@ -25,6 +25,13 @@
@@ -54,7 +918,7 @@ diff -ruN gA/glib-2.80.4/glib/gconvert.c gB/glib-2.80.4/glib/gconvert.c
  #ifndef G_OS_WIN32
  #include <iconv.h>
 +#ifdef __amigaos__
-+/* clib4's iconv_open() fails for every character set: use codesets.library instead */
++/* GNU libiconv, with codesets.library for the Amiga character sets it does not know */
 +#include "giconv-amiga.h"
 +#define iconv_open amiga_iconv_open
 +#define iconv amiga_iconv
@@ -63,10 +927,45 @@ diff -ruN gA/glib-2.80.4/glib/gconvert.c gB/glib-2.80.4/glib/gconvert.c
  #endif
  #include <errno.h>
  #include <stdio.h>
-diff -ruN gA/glib-2.80.4/glib/genviron.c gB/glib-2.80.4/glib/genviron.c
+@@ -1115,6 +1122,17 @@ g_get_filename_charsets (const gchar ***filename_charsets)
+ 		}
+ 	    }
+ 	}
++#ifdef __amigaos__
++      /* AmigaOS file names are in the system charset (Locale prefs), often
++       * ISO-8859-15, not UTF-8, whether or not setlocale() was called. */
++      else if (TRUE)
++	{
++	  const char *sys = amiga_locale_charset ();
++	  cache->filename_charsets = g_new0 (gchar *, 2);
++	  cache->is_utf8 = g_ascii_strcasecmp (sys, "UTF-8") == 0;
++	  cache->filename_charsets[0] = g_strdup (sys);
++	}
++#endif
+       else if (g_getenv ("G_BROKEN_FILENAMES") != NULL)
+ 	{
+ 	  cache->filename_charsets = g_new0 (gchar *, 2);
+diff --git glib-2.80.4/glib/gdir.c glib-2.80.4/glib/gdir.c
+index 073be6a..a290ab1 100644
+--- glib-2.80.4/glib/gdir.c
++++ glib-2.80.4/glib/gdir.c
+@@ -120,6 +120,11 @@ g_dir_open_with_errno (const gchar *path,
+ 
+   return g_steal_pointer (&dir);
+ #else
++#ifdef __amigaos4__
++  /* clib4 takes Amiga names: the current directory is "", not "." */
++  if (strcmp (path, ".") == 0 || strcmp (path, "./") == 0)
++    path = "";
++#endif
+   dirp = opendir (path);
+ 
+   if (dirp == NULL)
+diff --git glib-2.80.4/glib/genviron.c glib-2.80.4/glib/genviron.c
+index b72871b..da57fc9 100644
 --- glib-2.80.4/glib/genviron.c
 +++ glib-2.80.4/glib/genviron.c
-@@ -327,6 +327,9 @@
+@@ -327,6 +327,9 @@ g_setenv (const gchar *variable,
  
  #ifdef HAVE__NSGETENVIRON
  #define environ (*_NSGetEnviron())
@@ -76,10 +975,181 @@ diff -ruN gA/glib-2.80.4/glib/genviron.c gB/glib-2.80.4/glib/genviron.c
  #else
  /* According to the Single Unix Specification, environ is not
   * in any system header, although unistd.h often declares it.
-diff -ruN gA/glib-2.80.4/glib/ghostutils.c gB/glib-2.80.4/glib/ghostutils.c
+diff --git glib-2.80.4/glib/gfileutils.c glib-2.80.4/glib/gfileutils.c
+index 2801777..f64d32e 100644
+--- glib-2.80.4/glib/gfileutils.c
++++ glib-2.80.4/glib/gfileutils.c
+@@ -190,6 +190,7 @@ g_mkdir_with_parents (const gchar *pathname,
+       return -1;
+     }
+ 
++#ifndef __amigaos4__
+   /* try to create the full path first */
+   if (g_mkdir (pathname, mode) == 0)
+     return 0;
+@@ -202,6 +203,19 @@ g_mkdir_with_parents (const gchar *pathname,
+         }
+       return 0;
+     }
++#else
++  /* No shortcut: the walk below stops at a plain file in the path. On
++   * AmigaOS, CreateDir() below a plain file on RAM: crashes the caller. */
++  if (g_file_test (pathname, G_FILE_TEST_EXISTS))
++    {
++      if (!g_file_test (pathname, G_FILE_TEST_IS_DIR))
++        {
++          errno = ENOTDIR;
++          return -1;
++        }
++      return 0;
++    }
++#endif
+ 
+   /* walk the full path and try creating each element */
+   fn = g_strdup (pathname);
+@@ -1448,7 +1462,7 @@ consistent_out:
+       gboolean do_fsync;
+ 
+       open_flags = O_RDWR | O_BINARY | O_CREAT | O_CLOEXEC;
+-#ifdef O_NOFOLLOW
++#if defined (O_NOFOLLOW) && !defined (__amigaos4__) /* clib4 ignores O_NOFOLLOW */
+       /* Windows doesn’t have symlinks, so O_NOFOLLOW is unnecessary there. */
+       open_flags |= O_NOFOLLOW;
+ #endif
+@@ -1460,7 +1474,7 @@ consistent_out:
+         {
+           int saved_errno = errno;
+ 
+-#ifdef O_NOFOLLOW
++#if defined (O_NOFOLLOW) && !defined (__amigaos4__) /* clib4 ignores O_NOFOLLOW */
+           /* ELOOP indicates that @filename is a symlink, since we used
+            * O_NOFOLLOW (alternately it could indicate that @filename contains
+            * looping or too many symlinks). In either case, try again on the
+@@ -1778,6 +1792,11 @@ g_get_tmp_name (const gchar      *tmpl,
+ 
+   if (G_IS_DIR_SEPARATOR (tmpdir [strlen (tmpdir) - 1]))
+     sep = "";
++#ifdef __amigaos__
++  /* "T:" + "x" is "T:x": "T:/x" would be the parent of T: */
++  else if (tmpdir[0] != '\0' && tmpdir[strlen (tmpdir) - 1] == ':')
++    sep = "";
++#endif
+   else
+     sep = G_DIR_SEPARATOR_S;
+ 
+@@ -1978,7 +1997,14 @@ g_build_path_va (const gchar  *separator,
+       if (end == start)
+ 	continue;
+ 
++#ifdef __amigaos__
++      /* "SYS:" + "x" is "SYS:x": a slash after the colon would mean the
++       * parent of the volume's root. */
++      if (!is_first && !(separator[0] == '/' && separator[1] == '\0' &&
++                         result->len > 0 && result->str[result->len - 1] == ':'))
++#else
+       if (!is_first)
++#endif
+ 	g_string_append (result, separator);
+       
+       g_string_append_len (result, start, end - start);
+@@ -2458,6 +2484,16 @@ g_path_is_absolute (const gchar *file_name)
+     return TRUE;
+ #endif
+ 
++#ifdef __amigaos__
++  /* "Volume:" or "Assign:" before any '/' is an absolute AmigaDOS path */
++  {
++    const gchar *colon = strchr (file_name, ':');
++    const gchar *slash = strchr (file_name, '/');
++    if (colon != NULL && colon > file_name && (slash == NULL || colon < slash))
++      return TRUE;
++  }
++#endif
++
+   return FALSE;
+ }
+ 
+@@ -2521,6 +2557,16 @@ g_path_skip_root (const gchar *file_name)
+       return (gchar *)file_name;
+     }
+ 
++#ifdef __amigaos__
++  /* Skip "Volume:" */
++  {
++    const gchar *colon = strchr (file_name, ':');
++    const gchar *slash = strchr (file_name, '/');
++    if (colon != NULL && colon > file_name && (slash == NULL || colon < slash))
++      return (gchar *)colon + 1;
++  }
++#endif
++
+ #ifdef G_OS_WIN32
+   /* Skip X:\ */
+   if (g_ascii_isalpha (file_name[0]) &&
+@@ -2625,6 +2671,19 @@ g_path_get_basename (const gchar *file_name)
+   while (base >=0 && !G_IS_DIR_SEPARATOR (file_name [base]))
+     base--;
+ 
++#ifdef __amigaos__
++      /* "SYS:foo" -> "foo"; a bare volume root "SYS:" is its own basename. */
++      {
++        const gchar *colon = strchr (file_name, ':');
++        if (colon != NULL && (gssize) (colon - file_name) >= last_nonslash)
++          return g_strndup (file_name, last_nonslash + 1);
++        /* base is the index of the separator before the basename: the
++         * colon, unless a '/' after it was found already */
++        if (colon != NULL && base < (gssize) (colon - file_name))
++          base = colon - file_name;
++      }
++#endif
++
+ #ifdef G_OS_WIN32
+   if (base == -1 &&
+       g_ascii_isalpha (file_name[0]) &&
+@@ -2688,6 +2747,12 @@ g_path_get_dirname (const gchar *file_name)
+ 
+   if (!base)
+     {
++#ifdef __amigaos__
++      /* "SYS:foo" and "SYS:" both have the volume root "SYS:" as parent. */
++      const gchar *colon = strchr (file_name, ':');
++      if (colon != NULL)
++        return g_strndup (file_name, colon - file_name + 1);
++#endif
+ #ifdef G_OS_WIN32
+       if (g_ascii_isalpha (file_name[0]) && file_name[1] == ':')
+         {
+@@ -2824,6 +2889,13 @@ g_canonicalize_filename (const gchar *filename,
+       return g_build_filename (G_DIR_SEPARATOR_S, filename, NULL);
+     }
+ 
++#ifdef __amigaos__
++  /* "Volume:path": treat the ':' as the root separator while canonicalizing */
++  gchar *amiga_colon = (after_root > canon && after_root[-1] == ':') ? after_root - 1 : NULL;
++  if (amiga_colon != NULL)
++    *amiga_colon = G_DIR_SEPARATOR;
++#endif
++
+   /* Find the first dir separator and use the canonical dir separator. */
+   for (output = after_root - 1;
+        (output >= canon) && G_IS_DIR_SEPARATOR (*output);
+@@ -2902,6 +2974,11 @@ g_canonicalize_filename (const gchar *filename,
+ 
+   *output = '\0';
+ 
++#ifdef __amigaos__
++  if (amiga_colon != NULL)
++    *amiga_colon = ':';
++#endif
++
+   return canon;
+ }
+ 
+diff --git glib-2.80.4/glib/ghostutils.c glib-2.80.4/glib/ghostutils.c
+index fbc9b11..835f4f8 100644
 --- glib-2.80.4/glib/ghostutils.c
 +++ glib-2.80.4/glib/ghostutils.c
-@@ -415,7 +415,7 @@
+@@ -415,7 +415,7 @@ get_hostname_max_length_bytes (void)
  #ifdef HOST_NAME_MAX
    return HOST_NAME_MAX;
  #else
@@ -88,15 +1158,19 @@ diff -ruN gA/glib-2.80.4/glib/ghostutils.c gB/glib-2.80.4/glib/ghostutils.c
  #endif /* HOST_NAME_MAX */
  #else
    /* Fallback to some reasonable value
-diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
---- glib-2.80.4/glib/giconv-amiga.c
+diff --git glib-2.80.4/glib/giconv-amiga.c glib-2.80.4/glib/giconv-amiga.c
+new file mode 100644
+index 0000000..cdb6430
+--- /dev/null
 +++ glib-2.80.4/glib/giconv-amiga.c
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,361 @@
 +/*
 + * giconv-amiga.c - iconv() on top of the character set tables of codesets.library.
 + *
-+ * Supported: UTF-8, US-ASCII and every single byte character set codesets.library knows
-+ * (ISO-8859-x, windows-125x, KOI8-R, Amiga-1251, ...). Not supported: UTF-16/32 (EINVAL).
++ * GNU libiconv (from the SDK) is tried first: it knows UTF-16/32 and most character sets.
++ * For names it does not know, the tables of codesets.library are used: UTF-8, US-ASCII and
++ * every single byte character set codesets.library knows (ISO-8859-x, windows-125x, KOI8-R,
++ * Amiga-1251, ...).
 + * shortcut: byte-at-a-time conversion, upgrade if conversion speed ever matters.
 + */
 +#include "giconv-amiga.h"
@@ -118,7 +1192,14 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 +	unsigned char code;
 +} rev_t;
 +
++/* GNU libiconv from the SDK (linked with -liconv); clib4's own <iconv.h> shadows its header */
++typedef void *gnu_iconv_t;
++extern gnu_iconv_t libiconv_open (const char *tocode, const char *fromcode);
++extern size_t libiconv (gnu_iconv_t cd, char **inbuf, size_t *inbytesleft, char **outbuf, size_t *outbytesleft);
++extern int libiconv_close (gnu_iconv_t cd);
++
 +struct amiga_cd {
++	gnu_iconv_t gnu; /* set: GNU libiconv does the work, the rest is unused */
 +	int from_kind, to_kind;
 +	const struct codeset *from_cs, *to_cs;
 +	rev_t rev[256]; /* destination character set sorted by Unicode value */
@@ -240,6 +1321,19 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 +	char tn[64], fn[64];
 +	int dummy1 = 0, dummy2 = 0, i;
 +
++	gnu_iconv_t gnu = libiconv_open (to, from);
++
++	if (gnu != (gnu_iconv_t) -1) {
++		cd = calloc (1, sizeof (*cd));
++		if (cd == NULL) {
++			libiconv_close (gnu);
++			errno = ENOMEM;
++			return (void *) -1;
++		}
++		cd->gnu = gnu;
++		return cd;
++	}
++
 +	cd = calloc (1, sizeof (*cd));
 +	if (cd == NULL)
 +		return (void *) -1;
@@ -267,6 +1361,10 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 +
 +int amiga_iconv_close (void *cdp)
 +{
++	struct amiga_cd *cd = cdp;
++
++	if (cd->gnu != NULL)
++		libiconv_close (cd->gnu);
 +	free (cdp);
 +	return 0;
 +}
@@ -374,6 +1472,8 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 +	struct amiga_cd *cd = cdp;
 +	size_t irreversible = 0;
 +
++	if (cd->gnu != NULL)
++		return libiconv (cd->gnu, inbuf, inbytes, outbuf, outbytes);
 +	if (inbuf == NULL || *inbuf == NULL)
 +		return 0; /* reset: there is no shift state */
 +
@@ -425,17 +1525,20 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 +	}
 +	return irreversible;
 +}
-diff -ruN gA/glib-2.80.4/glib/giconv-amiga.h gB/glib-2.80.4/glib/giconv-amiga.h
---- glib-2.80.4/glib/giconv-amiga.h
+diff --git glib-2.80.4/glib/giconv-amiga.h glib-2.80.4/glib/giconv-amiga.h
+new file mode 100644
+index 0000000..fc4e8f2
+--- /dev/null
 +++ glib-2.80.4/glib/giconv-amiga.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,16 @@
 +#ifndef GICONV_AMIGA_H
 +#define GICONV_AMIGA_H
 +
 +#include <stddef.h>
 +
-+/* iconv() replacements for AmigaOS: clib4's iconv_open() fails for every character set, so the
-+ * conversion is done here with the tables of codesets.library. UTF-8 and the single byte sets. */
++/* iconv() replacements for AmigaOS: GNU libiconv from the SDK (clib4's own iconv knows few
++ * character sets), with the tables of codesets.library for the Amiga character sets it does
++ * not know (UTF-8 and the single byte sets). */
 +void *amiga_iconv_open (const char *to, const char *from);
 +size_t amiga_iconv (void *cd, char **inbuf, size_t *inbytes, char **outbuf, size_t *outbytes);
 +int amiga_iconv_close (void *cd);
@@ -444,7 +1547,8 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.h gB/glib-2.80.4/glib/giconv-amiga.h
 +const char *amiga_locale_charset (void);
 +
 +#endif
-diff -ruN gA/glib-2.80.4/glib/giounix.c gB/glib-2.80.4/glib/giounix.c
+diff --git glib-2.80.4/glib/giounix.c glib-2.80.4/glib/giounix.c
+index 84e8135..cef5128 100644
 --- glib-2.80.4/glib/giounix.c
 +++ glib-2.80.4/glib/giounix.c
 @@ -36,6 +36,9 @@
@@ -457,7 +1561,22 @@ diff -ruN gA/glib-2.80.4/glib/giounix.c gB/glib-2.80.4/glib/giounix.c
  #include <sys/stat.h>
  #include <stdio.h>
  #include <unistd.h>
-@@ -631,11 +634,27 @@
+@@ -390,6 +393,14 @@ g_io_unix_set_flags (GIOChannel *channel,
+   if (fcntl (unix_channel->fd, F_SETFL, fcntl_flags) == -1)
+     {
+       int errsv = errno;
++#ifdef __amigaos4__
++      /* clib4 refuses F_SETFL on plain files (EBADF), where O_NONBLOCK
++       * has no effect anyway (g_io_channel_new_file sets O_APPEND at open) */
++      struct stat st;
++      if (errsv == EBADF && fstat (unix_channel->fd, &st) == 0 &&
++          S_ISREG (st.st_mode))
++        return G_IO_STATUS_NORMAL;
++#endif
+       g_set_error_literal (err, G_IO_CHANNEL_ERROR,
+                            g_io_channel_error_from_errno (errsv),
+                            g_strerror (errsv));
+@@ -631,11 +642,27 @@ g_io_channel_unix_new (gint fd)
    /* Newer UNIX versions support S_ISSOCK(), fstat() will probably
     * succeed in most cases.
     */
@@ -485,10 +1604,56 @@ diff -ruN gA/glib-2.80.4/glib/giounix.c gB/glib-2.80.4/glib/giounix.c
  
    g_io_unix_get_flags (channel); /* Sets is_readable, is_writeable */
  
-diff -ruN gA/glib-2.80.4/glib/gmain.c gB/glib-2.80.4/glib/gmain.c
+diff --git glib-2.80.4/glib/gmain.c glib-2.80.4/glib/gmain.c
+index 6d56ab3..bc678e4 100644
 --- glib-2.80.4/glib/gmain.c
 +++ glib-2.80.4/glib/gmain.c
-@@ -5598,6 +5598,9 @@
+@@ -253,6 +253,9 @@ struct _GChildWatchSource
+ #ifndef G_OS_WIN32
+   gboolean child_maybe_exited; /* (atomic) */
+ #endif /* G_OS_WIN32 */
++#ifdef __amigaos__
++  gint64 next_waitpid; /* monotonic time of the next waitpid() look */
++#endif
+ };
+ 
+ struct _GUnixSignalWatchSource
+@@ -5383,6 +5386,22 @@ g_child_watch_prepare (GSource *source,
+     if (child_watch_source->poll.fd >= 0)
+       return FALSE;
+ 
++#ifdef __amigaos__
++    /* clib4 raises no SIGCHLD when a child ends: look with waitpid() (in
++     * dispatch) every 50 ms. Only be ready when that time has come: a
++     * source that is always ready starves every lower-priority source in
++     * its context (GSubprocess sends its signals from an idle). */
++    {
++      gint64 now = g_source_get_time (source);
++
++      if (now < child_watch_source->next_waitpid)
++        {
++          *timeout = (gint) ((child_watch_source->next_waitpid - now + 999) / 1000);
++          return FALSE;
++        }
++      return TRUE;
++    }
++#endif
+     return g_atomic_int_get (&child_watch_source->child_maybe_exited);
+   }
+ #endif /* G_OS_WIN32 */
+@@ -5406,6 +5425,11 @@ g_child_watch_check (GSource *source)
+       return child_exited;
+     }
+ #endif /* HAVE_PIDFD */
++#ifdef __amigaos__
++  /* No SIGCHLD (see prepare): let dispatch ask waitpid(WNOHANG) when due. */
++  if (g_source_get_time (source) >= child_watch_source->next_waitpid)
++    g_atomic_int_set (&child_watch_source->child_maybe_exited, TRUE);
++#endif
+   child_exited = g_atomic_int_get (&child_watch_source->child_maybe_exited);
+ #endif /* G_OS_WIN32 */
+ 
+@@ -5598,6 +5622,9 @@ ref_unix_signal_handler_unlocked (int signum)
        struct sigaction action;
        action.sa_handler = g_unix_signal_handler;
        sigemptyset (&action.sa_mask);
@@ -498,96 +1663,659 @@ diff -ruN gA/glib-2.80.4/glib/gmain.c gB/glib-2.80.4/glib/gmain.c
  #ifdef SA_RESTART
        action.sa_flags = SA_RESTART | SA_NOCLDSTOP;
  #else
-diff -ruN gA/glib-2.80.4/glib/gspawn.c gB/glib-2.80.4/glib/gspawn.c
---- glib-2.80.4/glib/gspawn.c
-+++ glib-2.80.4/glib/gspawn.c
-@@ -327,6 +327,10 @@
-   if (standard_error)
-     *standard_error = NULL;
-   
-+#ifdef __amigaos__  /* shortcut: sync spawn needs pipes + wait; not supported on clib4 yet */
-+  g_set_error (error, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED, "g_spawn_sync is not supported on AmigaOS");
-+  return FALSE;
-+#endif
-   if (!fork_exec (FALSE,
-                   working_directory,
-                   (const gchar * const *) argv,
-@@ -816,6 +820,33 @@
-   if ((flags & INHERITS_OR_NULL_STDERR) != 0)
-     stderr_pipe_out = NULL;
- 
+@@ -5828,6 +5855,9 @@ g_child_watch_dispatch (GSource    *source,
+         if (pid == 0)
+           {
+             /* Not exited yet. Wait longer. */
 +#ifdef __amigaos__
-+  /* shortcut: spawnvpe_fork only. No pipes, fds, child_setup, custom envp or wait.
-+   * Upgrade: real pipes via clib4 pipe() + spawnvpe_fork fhin/fhout/fherr. */
-+  if (stdin_pipe_out || stdout_pipe_out || stderr_pipe_out || stdin_fd >= 0 || stdout_fd >= 0 ||
-+      stderr_fd >= 0 || n_fds > 0 || child_setup != NULL || envp != NULL)
-+    {
-+      g_set_error (error, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED,
-+                   "pipes, fds, child setup and custom environment are not supported on AmigaOS");
-+      return FALSE;
-+    }
-+  {
-+    /* clib4 spawnvpe_fork: fhin/fhout/fherr are parent fd numbers, -1 means NIL:.
-+     * GLib defaults: stdin is /dev/null unless G_SPAWN_CHILD_INHERITS_STDIN; stdout/stderr inherited. */
-+    int fhin = (flags & G_SPAWN_CHILD_INHERITS_STDIN) ? 0 : -1;
-+    int fhout = (flags & G_SPAWN_STDOUT_TO_DEV_NULL) ? -1 : 1;
-+    int fherr = (flags & G_SPAWN_STDERR_TO_DEV_NULL) ? -1 : 2;
-+    int pid = spawnvpe_fork (argv[0], (const char **) argv, NULL, working_directory, fhin, fhout, fherr);
-+    if (pid < 0)
-+      {
-+        g_set_error (error, G_SPAWN_ERROR, G_SPAWN_ERROR_FORK, "spawnvpe_fork failed: %s", g_strerror (errno));
-+        return FALSE;
-+      }
-+    if (child_pid_out)
-+      *child_pid_out = pid;
-+    return TRUE;
-+  }
-+#else
-   return fork_exec (!(flags & G_SPAWN_DO_NOT_REAP_CHILD),
-                     working_directory,
-                     (const gchar * const *) argv,
-@@ -841,6 +872,7 @@
-                     target_fds,
-                     n_fds,
-                     error);
-+#endif /* __amigaos__ */
++            child_watch_source->next_waitpid = g_get_monotonic_time () + 50000;
++#endif
+             return TRUE;
+           }
+ 
+diff --git glib-2.80.4/glib/gmessages.c glib-2.80.4/glib/gmessages.c
+index 06437f6..2c272e6 100644
+--- glib-2.80.4/glib/gmessages.c
++++ glib-2.80.4/glib/gmessages.c
+@@ -426,6 +426,11 @@ _g_log_abort (gboolean breakpoint)
+     G_BREAKPOINT ();
+   else
+     g_abort ();
++#ifdef __amigaos4__
++  /* clib4 ignores SIGTRAP with no handler installed (POSIX: terminate),
++   * and the callers of this function never return */
++  g_abort ();
++#endif
  }
  
- /**
-@@ -891,6 +923,12 @@
-   g_return_val_if_fail (stdin_fd < 0 ||
-                         !(flags & G_SPAWN_CHILD_INHERITS_STDIN), FALSE);
+ #ifdef G_OS_WIN32
+diff --git glib-2.80.4/glib/gpoll.c glib-2.80.4/glib/gpoll.c
+index 5afc759..1ac3dae 100644
+--- glib-2.80.4/glib/gpoll.c
++++ glib-2.80.4/glib/gpoll.c
+@@ -33,6 +33,10 @@
+  */
  
-+#ifdef __amigaos__  /* shortcut: use the spawnvpe_fork path of g_spawn_async_with_pipes_and_fds */
-+  return g_spawn_async_with_pipes_and_fds (working_directory, (const gchar * const *) argv,
-+                                           (const gchar * const *) envp, flags, child_setup, user_data,
-+                                           stdin_fd, stdout_fd, stderr_fd, NULL, NULL, 0,
-+                                           child_pid, NULL, NULL, NULL, error);
+ #include "config.h"
++
++#ifdef __amigaos__
++#include <pthread.h>
 +#endif
-   return fork_exec (!(flags & G_SPAWN_DO_NOT_REAP_CHILD),
-                     working_directory,
-                     (const gchar * const *) argv,
-@@ -1885,6 +1923,7 @@
+ #include "glibconfig.h"
+ #include "giochannel.h"
+ 
+@@ -124,7 +128,34 @@ g_poll (GPollFD *fds,
+ 	guint    nfds,
+ 	gint     timeout)
+ {
++#ifdef __amigaos__
++  /* clib4's poll() does not notice pthread_cancel(), and clib4's exit
++   * cancels and joins every thread: a thread polling with no timeout (the
++   * GLib worker) would keep the program from ever ending. Wait in slices
++   * and check for cancellation in between. */
++  gint64 end_time = timeout > 0 ? g_get_monotonic_time () + (gint64) timeout * 1000 : 0;
++
++  for (;;)
++    {
++      gint slice = 100;
++      int ret;
++
++      if (timeout >= 0)
++        {
++          gint64 left = timeout > 0 ? (end_time - g_get_monotonic_time () + 999) / 1000 : 0;
++          if (left < slice)
++            slice = left > 0 ? (gint) left : 0;
++        }
++
++      ret = poll ((struct pollfd *)fds, nfds, slice);
++      if (ret != 0 || slice < 100)
++        return ret;
++
++      pthread_testcancel ();
++    }
++#else
+   return poll ((struct pollfd *)fds, nfds, timeout);
++#endif
+ }
+ 
+ #else	/* !HAVE_POLL */
+diff --git glib-2.80.4/glib/gspawn.c glib-2.80.4/glib/gspawn.c
+index d2ef460..c1fc21f 100644
+--- glib-2.80.4/glib/gspawn.c
++++ glib-2.80.4/glib/gspawn.c
+@@ -67,6 +67,7 @@
+ #include "gstrfuncs.h"
+ #include "gtestutils.h"
+ #include "gutils.h"
++#include "glib-private.h"
+ #include "glibintl.h"
+ #include "glib-unix.h"
+ 
+@@ -246,6 +247,43 @@ read_data (GString *str,
+     }
+ }
+ 
++#ifdef __amigaos__
++/* poll() cannot tell an empty AmigaOS pipe from one at end-of-file, so
++ * g_spawn_sync() reads each pipe to its end with blocking reads, stderr
++ * in a helper thread so neither pipe can fill up and stall the child. */
++typedef struct {
++  GString *str;
++  gint fd;
++  GError *error;
++  gboolean failed;
++} Os4ReadAll;
++
++static gboolean
++os4_read_all (GString *str, gint fd, GError **error)
++{
++  for (;;)
++    {
++      switch (read_data (str, fd, error))
++        {
++        case READ_FAILED:
++          return FALSE;
++        case READ_EOF:
++          return TRUE;
++        default:
++          break;
++        }
++    }
++}
++
++static gpointer
++os4_read_all_thread (gpointer data)
++{
++  Os4ReadAll *job = data;
++  job->failed = !os4_read_all (job->str, job->fd, &job->error);
++  return NULL;
++}
++#endif /* __amigaos__ */
++
+ /**
+  * g_spawn_sync:
+  * @working_directory: (type filename) (nullable): child's current working
+@@ -364,6 +402,33 @@ g_spawn_sync (const gchar          *working_directory,
+       errstr = g_string_new (NULL);
+     }
+ 
++#ifdef __amigaos__
++  {
++    Os4ReadAll errjob = { errstr, errpipe, NULL, FALSE };
++    GThread *err_thread = NULL;
++
++    if (outpipe >= 0 && errpipe >= 0)
++      {
++        err_thread = g_thread_try_new ("spawn-stderr", os4_read_all_thread, &errjob, error);
++        if (err_thread == NULL)
++          failed = TRUE;
++      }
++    if (!failed && outpipe >= 0)
++      failed = !os4_read_all (outstr, outpipe, error);
++    if (err_thread != NULL)
++      {
++        g_thread_join (err_thread);
++        if (errjob.failed && !failed)
++          {
++            failed = TRUE;
++            g_propagate_error (error, g_steal_pointer (&errjob.error));
++          }
++        g_clear_error (&errjob.error);
++      }
++    else if (!failed && errpipe >= 0)
++      failed = !os4_read_all (errstr, errpipe, error);
++  }
++#else
+   /* Read data until we get EOF on both pipes. */
+   while (!failed &&
+          (outpipe >= 0 ||
+@@ -435,6 +500,8 @@ g_spawn_sync (const gchar          *working_directory,
+         }
+     }
+ 
++#endif /* __amigaos__ */
++
+   /* These should only be open still if we had an error.  */
+   g_clear_fd (&outpipe, NULL);
+   g_clear_fd (&errpipe, NULL);
+@@ -1885,6 +1952,7 @@ source_fds_collide_with_pipe (const GUnixPipe  *pipefd,
            _g_spawn_invalid_source_fd (pipefd->fds[G_UNIX_PIPE_END_WRITE], source_fds, n_fds, error));
  }
  
-+#ifndef __amigaos__  /* clib4 has no fork(); see the AmigaOS branch in g_spawn_async_with_pipes_and_fds */
++#ifndef __amigaos__
  static gboolean
  fork_exec (gboolean              intermediate_child,
             const gchar          *working_directory,
-@@ -2437,6 +2476,8 @@
+@@ -2436,6 +2504,291 @@ success:
+ 
    return FALSE;
  }
- 
-+#endif /* !__amigaos__ */
++#else /* __amigaos__ */
 +
++/* AmigaOS: drop "." components ("Work:x/./y", "RAM:t/."), which Unix code
++ * writes freely but AmigaOS reads as a folder named "."; NULL stays NULL */
++static gchar *
++amiga_drop_dot_components (const gchar *path)
++{
++  const gchar *colon, *slash, *rest;
++  gchar **parts, **kept, *joined, *result;
++  gsize i, n = 0;
++
++  if (path == NULL)
++    return NULL;
++
++  /* keep a volume name ("Work:") apart; every other component except "."
++   * stays as it is, empty ones too (they are parent steps) */
++  colon = strchr (path, ':');
++  slash = strchr (path, '/');
++  rest = (colon != NULL && (slash == NULL || colon < slash)) ? colon + 1 : path;
++
++  parts = g_strsplit (rest, "/", -1);
++  kept = g_new0 (gchar *, g_strv_length (parts) + 1);
++  for (i = 0; parts[i] != NULL; i++)
++    if (strcmp (parts[i], ".") != 0)
++      kept[n++] = parts[i];
++  joined = g_strjoinv ("/", kept);
++  /* "x//." or "/.": the empty component before the dropped "." was a
++   * parent step; now last, it would read as nothing, so close it with "/" */
++  if (n > 0 && kept[n - 1][0] == '\0' && i > 0 && strcmp (parts[i - 1], ".") == 0)
++    {
++      gchar *tmp = g_strconcat (joined, "/", NULL);
++      g_free (joined);
++      joined = tmp;
++    }
++  result = g_strdup_printf ("%.*s%s", (int) (rest - path), path, joined);
++
++  g_free (joined);
++  g_free (kept);
++  g_strfreev (parts);
++  return result;
++}
++
++/* AmigaOS: the program to start, as a path with a volume name, or NULL
++ * when a PATH search finds nothing. Same rules as Unix fork_exec(): a name
++ * without "/" is searched in PATH when asked (PATH from envp first with
++ * search_path_from_envp, then the environment, then clib4's default); any
++ * other relative name counts from the child's folder. PATH entries are in
++ * clib4's format and translated (design note in gamigapath.c), and
++ * $PATH_SEPARATOR is taken from the same environment as $PATH. */
++static gchar *
++amiga_resolve_program (const gchar         *file,
++                       const gchar * const *envp,
++                       const gchar         *working_directory,
++                       gboolean             search_path,
++                       gboolean             search_path_from_envp)
++{
++  gchar *cwd, *base, *found = NULL;
++
++  if (g_amiga_path_is_absolute (file))
++    return g_strdup (file);
++
++  cwd = g_get_current_dir ();
++  if (working_directory == NULL)
++    base = g_strdup (cwd);
++  else if (g_amiga_path_is_absolute (working_directory))
++    base = g_strdup (working_directory);
++  else
++    base = g_amiga_path_join (cwd, working_directory);
++  g_free (cwd);
++
++  if ((search_path || search_path_from_envp) && strchr (file, '/') == NULL)
++    {
++      const gchar *path = NULL, *separator = NULL;
++      gchar **dirs;
++      gsize i;
++
++      if (search_path_from_envp)
++        {
++          path = g_environ_getenv ((gchar **) envp, "PATH");
++          separator = g_environ_getenv ((gchar **) envp, "PATH_SEPARATOR");
++        }
++      if (search_path && path == NULL)
++        {
++          path = g_getenv ("PATH");
++          separator = g_getenv ("PATH_SEPARATOR");
++        }
++      if (path == NULL)
++        {
++          path = "/C:.:/APPDIR:/PROGDIR:/ram:/SDK/C:/SDK/Local/C:";
++          separator = NULL;
++        }
++
++      if (path[0] == '\0')
++        {
++          /* an empty $PATH means the current folder (only for $PATH) */
++          dirs = g_new0 (gchar *, 2);
++          dirs[0] = g_strdup ("");
++        }
++      else
++        dirs = g_amiga_search_path_split (path, separator);
++      for (i = 0; dirs[i] != NULL && found == NULL; i++)
++        {
++          gchar *candidate = g_amiga_path_join (dirs[i], file);
++
++          if (!g_amiga_path_is_absolute (candidate))
++            {
++              gchar *tmp = g_amiga_path_join (base, candidate);
++              g_free (candidate);
++              candidate = tmp;
++            }
++          if (g_file_test (candidate, G_FILE_TEST_IS_EXECUTABLE) &&
++              !g_file_test (candidate, G_FILE_TEST_IS_DIR))
++            found = g_steal_pointer (&candidate);
++          g_free (candidate);
++        }
++      g_strfreev (dirs);
++    }
++  else
++    found = g_amiga_path_join (base, file);
++
++  g_free (base);
++  return found;
++}
++
++/* AmigaOS 4 has no fork(): start the child with clib4's spawnvpe_fork(),
++ * which loads the program itself (LoadSeg, then the shell's command path)
++ * and runs it asynchronously with the given fds as its Input/Output/Error,
++ * returning its process id, usable with waitpid(). Unlike spawnvpe(), which
++ * goes through the shell, a program that does not exist fails here with
++ * ENOENT instead of starting a shell that prints "Unknown command"; the
++ * price is that AmigaDOS scripts and shell built-ins cannot be started.
++ * Not supported: child_setup (there is no child-side hook), fd remapping
++ * beyond 0-2 (source_fds/target_fds), close_descriptors (implicit). */
++static gboolean
++fork_exec (gboolean              intermediate_child,
++           const gchar          *working_directory,
++           const gchar * const  *argv,
++           const gchar * const  *envp,
++           gboolean              close_descriptors,
++           gboolean              search_path,
++           gboolean              search_path_from_envp,
++           gboolean              stdout_to_null,
++           gboolean              stderr_to_null,
++           gboolean              child_inherits_stdin,
++           gboolean              file_and_argv_zero,
++           gboolean              cloexec_pipes,
++           GSpawnChildSetupFunc  child_setup,
++           gpointer              user_data,
++           GPid                 *child_pid,
++           gint                 *stdin_pipe_out,
++           gint                 *stdout_pipe_out,
++           gint                 *stderr_pipe_out,
++           gint                  stdin_fd,
++           gint                  stdout_fd,
++           gint                  stderr_fd,
++           const gint           *source_fds,
++           const gint           *target_fds,
++           gsize                 n_fds,
++           GError              **error)
++{
++  GUnixPipe stdin_pipe = G_UNIX_PIPE_INIT;
++  GUnixPipe stdout_pipe = G_UNIX_PIPE_INIT;
++  GUnixPipe stderr_pipe = G_UNIX_PIPE_INIT;
++  const gchar *file;
++  gchar *exec_file = NULL;
++  gchar *wd = NULL;
++  const gchar * const *child_argv;
++  int fhin, fhout, fherr;
++  int pid, errsv;
++
++  if (n_fds > 0)
++    {
++      g_set_error_literal (error, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED,
++                           "Passing extra file descriptors to a child is not supported on AmigaOS 4");
++      return FALSE;
++    }
++
++  /* FD_CLOEXEC: clib4 hands every other open descriptor to the child, and a
++   * child holding the write end of its own stdin pipe never sees EOF. The
++   * child gets its ends through spawnvpe()'s handles, not by inheritance. */
++  if (stdin_pipe_out != NULL && !g_unix_pipe_open (&stdin_pipe, O_CLOEXEC, error))
++    goto cleanup;
++  if (stdout_pipe_out != NULL && !g_unix_pipe_open (&stdout_pipe, O_CLOEXEC, error))
++    goto cleanup;
++  if (stderr_pipe_out != NULL && !g_unix_pipe_open (&stderr_pipe, O_CLOEXEC, error))
++    goto cleanup;
++
++  if (stdin_pipe_out != NULL)
++    fhin = stdin_pipe.fds[G_UNIX_PIPE_END_READ];
++  else if (stdin_fd >= 0)
++    fhin = stdin_fd;
++  else
++    fhin = child_inherits_stdin ? 0 : -1;   /* -1 = NIL: */
++
++  if (stdout_pipe_out != NULL)
++    fhout = stdout_pipe.fds[G_UNIX_PIPE_END_WRITE];
++  else if (stdout_fd >= 0)
++    fhout = stdout_fd;
++  else
++    fhout = stdout_to_null ? -1 : 1;
++
++  if (stderr_pipe_out != NULL)
++    fherr = stderr_pipe.fds[G_UNIX_PIPE_END_WRITE];
++  else if (stderr_fd == 1)
++    /* POSIX sets stderr up after stdout, so fd 1 here is the child's own
++     * stdout (GSubprocess's STDERR_MERGE), not the parent's */
++    fherr = fhout;
++  else if (stderr_fd >= 0)
++    fherr = stderr_fd;
++  else
++    fherr = stderr_to_null ? -1 : 2;
++
++  if (file_and_argv_zero)
++    {
++      file = argv[0];
++      child_argv = argv + 1;
++    }
++  else
++    {
++      file = argv[0];
++      child_argv = argv;
++    }
++
++  /* child_setup cannot run in the child; run nothing rather than run it in
++   * the parent, where it would change the parent's state. */
++  (void) child_setup;
++  (void) user_data;
++
++  /* Find the program here: spawnvpe_fork() would always search clib4's own
++   * PATH, ignoring "do not search" and a PATH in envp, and it resolves a
++   * relative name from the parent's folder, not working_directory. */
++  wd = amiga_drop_dot_components (working_directory);
++  exec_file = amiga_resolve_program (file, envp, wd,
++                                     search_path, search_path_from_envp);
++  if (exec_file == NULL)
++    {
++      g_set_error (error, G_SPAWN_ERROR, G_SPAWN_ERROR_NOENT,
++                   _("Failed to execute child process “%s” (%s)"),
++                   file, g_strerror (ENOENT));
++      goto cleanup;
++    }
++
++  /* clib4's setenv() changes only its own environ array, not AmigaOS
++   * variables, and the child inherits AmigaOS variables: hand the current
++   * environment over explicitly when the caller passes none. */
++  pid = spawnvpe_fork (exec_file, (const char **) child_argv,
++                       (char **) (envp != NULL ? envp : (const gchar * const *) environ),
++                       wd, fhin, fhout, fherr);
++  errsv = errno;
++  g_clear_pointer (&exec_file, g_free);
++  g_clear_pointer (&wd, g_free);
++
++  if (pid <= 0)
++    {
++      g_set_error (error, G_SPAWN_ERROR, _g_spawn_exec_err_to_g_error (errsv),
++                   _("Failed to execute child process “%s” (%s)"),
++                   file, g_strerror (errsv));
++      goto cleanup;
++    }
++
++  /* The child has its own duplicates of the handles: close our child ends. */
++  g_unix_pipe_close (&stdin_pipe, G_UNIX_PIPE_END_READ, NULL);
++  g_unix_pipe_close (&stdout_pipe, G_UNIX_PIPE_END_WRITE, NULL);
++  g_unix_pipe_close (&stderr_pipe, G_UNIX_PIPE_END_WRITE, NULL);
++
++  if (child_pid)
++    *child_pid = pid;
++  if (stdin_pipe_out != NULL)
++    *stdin_pipe_out = g_unix_pipe_steal (&stdin_pipe, G_UNIX_PIPE_END_WRITE);
++  if (stdout_pipe_out != NULL)
++    *stdout_pipe_out = g_unix_pipe_steal (&stdout_pipe, G_UNIX_PIPE_END_READ);
++  if (stderr_pipe_out != NULL)
++    *stderr_pipe_out = g_unix_pipe_steal (&stderr_pipe, G_UNIX_PIPE_END_READ);
++
++  return TRUE;
++
++cleanup:
++  g_free (exec_file);
++  g_free (wd);
++  g_unix_pipe_clear (&stdin_pipe);
++  g_unix_pipe_clear (&stdout_pipe);
++  g_unix_pipe_clear (&stderr_pipe);
++  return FALSE;
++}
++#endif /* __amigaos__ */
+ 
  /* Based on execvp from GNU C Library */
  
- /* This function is called between fork() and exec() and hence must be
-diff -ruN gA/glib-2.80.4/glib/gtestutils.c gB/glib-2.80.4/glib/gtestutils.c
+diff --git glib-2.80.4/glib/gstdio.c glib-2.80.4/glib/gstdio.c
+index b4e1971..e3971af 100644
+--- glib-2.80.4/glib/gstdio.c
++++ glib-2.80.4/glib/gstdio.c
+@@ -1192,11 +1192,44 @@ g_rename (const gchar *oldfilename,
+     
+   errno = save_errno;
+   return retval;
++#elif defined (__amigaos4__)
++  /* POSIX rename() replaces an existing file; AmigaOS Rename() refuses
++   * (clib4 replaces only in its Unix path mode). Remove a plain file in the
++   * way and try again: not atomic, but the closest AmigaOS has. */
++  int retval = rename (oldfilename, newfilename);
++
++  if (retval == -1 && errno == EEXIST)
++    {
++      GStatBuf st;
++
++      if (g_lstat (newfilename, &st) == 0 && !S_ISDIR (st.st_mode) &&
++          g_unlink (newfilename) == 0)
++        retval = rename (oldfilename, newfilename);
++      else
++        errno = EEXIST;
++    }
++  return retval;
+ #else
+   return rename (oldfilename, newfilename);
+ #endif
+ }
+ 
++#ifdef __amigaos4__
++/* AmigaOS: creating a directory or a soft link whose parent is a plain file
++ * on RAM: corrupts the RAM disk and crashes the system (DSI in the kernel).
++ * TRUE when the parent of @path exists and is not a directory. */
++static gboolean
++amiga_parent_is_file (const char *path)
++{
++  gchar *dir = g_path_get_dirname (path);
++  GStatBuf st;
++  gboolean is_file = (g_stat (dir, &st) == 0 && !S_ISDIR (st.st_mode));
++
++  g_free (dir);
++  return is_file;
++}
++#endif
++
+ /**
+  * g_mkdir: 
+  * @filename: (type filename): a pathname in the GLib file name encoding
+@@ -1237,6 +1270,13 @@ g_mkdir (const gchar *filename,
+   errno = save_errno;
+   return retval;
+ #else
++#ifdef __amigaos4__
++  if (amiga_parent_is_file (filename))
++    {
++      errno = ENOTDIR;
++      return -1;
++    }
++#endif
+   return mkdir (filename, mode);
+ #endif
+ }
+diff --git glib-2.80.4/glib/gstdio.h glib-2.80.4/glib/gstdio.h
+index 42c177b..f12f5e4 100644
+--- glib-2.80.4/glib/gstdio.h
++++ glib-2.80.4/glib/gstdio.h
+@@ -72,7 +72,10 @@ typedef struct stat GStatBuf;
+ #define g_chmod   chmod
+ #define g_open    open
+ #define g_creat   creat
++#ifndef __amigaos4__
++/* AmigaOS: g_rename() is a real function there, see gstdio.c */
+ #define g_rename  rename
++#endif
+ #define g_mkdir   mkdir
+ #define g_stat    stat
+ #define g_lstat   lstat
+@@ -96,6 +99,12 @@ int g_unlink (const gchar *filename);
+ GLIB_AVAILABLE_IN_ALL
+ int g_rmdir  (const gchar *filename);
+ 
++#ifdef __amigaos4__
++GLIB_AVAILABLE_IN_ALL
++int g_rename (const gchar *oldfilename,
++              const gchar *newfilename);
++#endif
++
+ #else /* ! G_OS_UNIX */
+ 
+ /* Wrappers for C library functions that take pathname arguments. On
+diff --git glib-2.80.4/glib/gtestutils.c glib-2.80.4/glib/gtestutils.c
+index 5c5f905..f866e5f 100644
 --- glib-2.80.4/glib/gtestutils.c
 +++ glib-2.80.4/glib/gtestutils.c
-@@ -3797,7 +3797,7 @@
+@@ -3576,8 +3576,13 @@ typedef struct {
+   GIOChannel *stderr_io;
+   gboolean echo_stderr;
+   GString *stderr_str;
++#ifdef __amigaos4__
++  gboolean timed_out;
++#endif
+ } WaitForChildData;
+ 
++static gboolean child_read (GIOChannel *io, GIOCondition cond, gpointer user_data);
++
+ static void
+ check_complete (WaitForChildData *data)
+ {
+@@ -3595,6 +3600,18 @@ child_exited (GPid     pid,
+   g_assert (status != -1);
+   data->child_status = status;
+ 
++#ifdef __amigaos__
++  /* clib4's poll() may not report end-of-file on a pipe (an AmigaOS PIPE:
++   * looks the same empty or at end-of-file; clib4 2.5 never reports it), so
++   * the watches could wait forever. The child is gone, so read what is
++   * still in the pipes with blocking reads, up to end-of-file. The watches
++   * left behind only see end-of-file and go with the context. */
++  while (data->stdout_io != NULL && child_read (data->stdout_io, G_IO_IN, data))
++    ;
++  while (data->stderr_io != NULL && child_read (data->stderr_io, G_IO_IN, data))
++    ;
++#endif
++
+   check_complete (data);
+ }
+ 
+@@ -3605,6 +3622,12 @@ child_timeout (gpointer user_data)
+ 
+ #ifdef G_OS_WIN32
+   TerminateProcess (data->pid, G_TEST_STATUS_TIMED_OUT);
++#elif defined (__amigaos4__)
++  /* clib4: SIGALRM only interrupts a sleep (it does not end the child), and
++   * a wait status cannot tell a signal from an exit code: kill it and
++   * report G_TEST_STATUS_TIMED_OUT as on Windows. */
++  data->timed_out = TRUE;
++  kill (data->pid, SIGKILL);
+ #else
+   kill (data->pid, SIGALRM);
+ #endif
+@@ -3621,6 +3644,14 @@ child_read (GIOChannel *io, GIOCondition cond, gpointer user_data)
+   gchar buf[4096];
+   FILE *echo_file = NULL;
+ 
++#ifdef __amigaos__
++  /* child_exited() may already have read this pipe to end-of-file; a watch
++   * that was ready in the same poll still calls us then. Reading a PIPE:
++   * again after end-of-file waits for a new writer, i.e. forever. */
++  if (io != data->stdout_io && io != data->stderr_io)
++    return FALSE;
++#endif
++
+   status = g_io_channel_read_chars (io, buf, sizeof (buf), &nread, NULL);
+   if (status == G_IO_STATUS_ERROR || status == G_IO_STATUS_EOF)
+     {
+@@ -3680,6 +3711,9 @@ wait_for_child (GPid pid,
+ 
+   data.pid = pid;
+   data.child_status = -1;
++#ifdef __amigaos4__
++  data.timed_out = FALSE;
++#endif
+ 
+   context = g_main_context_new ();
+   data.loop = g_main_loop_new (context, FALSE);
+@@ -3742,6 +3776,10 @@ wait_for_child (GPid pid,
+ 
+   test_trap_last_pid = pid;
+   test_trap_last_status = data.child_status;
++#ifdef __amigaos4__
++  if (data.timed_out)
++    test_trap_last_status = G_TEST_STATUS_TIMED_OUT;
++#endif
+   test_trap_last_stdout = g_string_free (data.stdout_str, FALSE);
+   test_trap_last_stderr = g_string_free (data.stderr_str, FALSE);
+ 
+@@ -3797,7 +3835,7 @@ gboolean
  g_test_trap_fork (guint64        usec_timeout,
                    GTestTrapFlags test_trap_flags)
  {
@@ -596,7 +2324,540 @@ diff -ruN gA/glib-2.80.4/glib/gtestutils.c gB/glib-2.80.4/glib/gtestutils.c
    int stdout_pipe[2] = { -1, -1 };
    int stderr_pipe[2] = { -1, -1 };
    int errsv;
-diff -ruN gA/glib-2.80.4/glib/libcharset/localcharset.c gB/glib-2.80.4/glib/libcharset/localcharset.c
+@@ -4095,6 +4133,10 @@ g_test_subprocess (void)
+ gboolean
+ g_test_trap_has_passed (void)
+ {
++#ifdef __amigaos4__
++  if (test_trap_last_status == G_TEST_STATUS_TIMED_OUT)
++    return FALSE;
++#endif
+ #ifdef G_OS_UNIX
+   return (WIFEXITED (test_trap_last_status) &&
+       WEXITSTATUS (test_trap_last_status) == 0);
+@@ -4115,7 +4157,9 @@ g_test_trap_has_passed (void)
+ gboolean
+ g_test_trap_reached_timeout (void)
+ {
+-#ifdef G_OS_UNIX
++#ifdef __amigaos4__
++  return test_trap_last_status == G_TEST_STATUS_TIMED_OUT;
++#elif defined (G_OS_UNIX)
+   return (WIFSIGNALED (test_trap_last_status) &&
+       WTERMSIG (test_trap_last_status) == SIGALRM);
+ #else
+@@ -4128,6 +4172,11 @@ log_child_output (const gchar *process_id)
+ {
+   gchar *escaped;
+ 
++#ifdef __amigaos4__
++  if (test_trap_last_status == G_TEST_STATUS_TIMED_OUT)
++    g_test_message ("child process (%s) timed out", process_id);
++  else
++#endif
+ #ifdef G_OS_UNIX
+   if (WIFEXITED (test_trap_last_status)) /* normal exit */
+     {
+diff --git glib-2.80.4/glib/gthread-posix.c glib-2.80.4/glib/gthread-posix.c
+index ad4c006..8febc31 100644
+--- glib-2.80.4/glib/gthread-posix.c
++++ glib-2.80.4/glib/gthread-posix.c
+@@ -765,6 +765,14 @@ g_cond_clear (GCond *cond)
+   g_cond_impl_free (cond->p);
+ }
+ 
++#ifdef __amigaos__
++static void
++g_os4_cancel_unlock (void *mutex)
++{
++  pthread_mutex_unlock ((pthread_mutex_t *) mutex);
++}
++#endif
++
+ /**
+  * g_cond_wait:
+  * @cond: a #GCond
+@@ -791,8 +799,19 @@ g_cond_wait (GCond  *cond,
+ {
+   gint status;
+ 
++#ifdef __amigaos__
++  /* clib4's exit cancels and joins every thread. A thread cancelled in
++   * pthread_cond_wait() gets the mutex back (POSIX), so release it on the
++   * way out: otherwise the next thread waiting on it can never finish. */
++  pthread_cleanup_push (g_os4_cancel_unlock, g_mutex_get_impl (mutex));
++  status = pthread_cond_wait (g_cond_get_impl (cond), g_mutex_get_impl (mutex));
++  pthread_cleanup_pop (0);
++  if G_UNLIKELY (status != 0)
++    g_thread_abort (status, "pthread_cond_wait");
++#else
+   if G_UNLIKELY ((status = pthread_cond_wait (g_cond_get_impl (cond), g_mutex_get_impl (mutex))) != 0)
+     g_thread_abort (status, "pthread_cond_wait");
++#endif
+ }
+ 
+ /**
+@@ -915,8 +934,16 @@ g_cond_wait_until (GCond  *cond,
+     ts.tv_sec = relative / 1000000;
+     ts.tv_nsec = (relative % 1000000) * 1000;
+ 
++#ifdef __amigaos__
++    pthread_cleanup_push (g_os4_cancel_unlock, g_mutex_get_impl (mutex));
++    status = pthread_cond_timedwait_relative_np (g_cond_get_impl (cond), g_mutex_get_impl (mutex), &ts);
++    pthread_cleanup_pop (0);
++    if (status == 0)
++      return TRUE;
++#else
+     if ((status = pthread_cond_timedwait_relative_np (g_cond_get_impl (cond), g_mutex_get_impl (mutex), &ts)) == 0)
+       return TRUE;
++#endif
+   }
+ #elif defined (HAVE_PTHREAD_CONDATTR_SETCLOCK) && defined (CLOCK_MONOTONIC)
+   /* This is the exact check we used during init to set the clock to
+diff --git glib-2.80.4/glib/gtimezone.c glib-2.80.4/glib/gtimezone.c
+index 0c3cae3..27ded5c 100644
+--- glib-2.80.4/glib/gtimezone.c
++++ glib-2.80.4/glib/gtimezone.c
+@@ -28,6 +28,7 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <signal.h>
++#include <time.h>
+ 
+ #include "gmappedfile.h"
+ #include "gtestutils.h"
+@@ -1754,6 +1755,120 @@ g_time_zone_new (const gchar *identifier)
+   return g_steal_pointer (&tz);
+ }
+ 
++#ifdef __amigaos__
++#include <proto/exec.h>
++#include <proto/timezone.h>
++#include <libraries/timezone.h>
++
++/* A POSIX TZ name: 3+ letters as they are, anything else quoted <...>. */
++static void
++os4_tz_append_name (GString *out, const char *name, int32 minutes_west)
++{
++  gsize i, n = strlen (name);
++  gboolean plain = n >= 3;
++
++  for (i = 0; i < n && plain; i++)
++    plain = g_ascii_isalpha (name[i]);
++  if (plain)
++    g_string_append (out, name);
++  else
++    g_string_append_printf (out, "<%c%02d%02d>", minutes_west > 0 ? '-' : '+',
++                            (int) (ABS (minutes_west) / 60), (int) (ABS (minutes_west) % 60));
++}
++
++/* POSIX offsets are positive west of Greenwich, like timezone.library's. */
++static void
++os4_tz_append_offset (GString *out, int32 minutes_west)
++{
++  g_string_append_printf (out, "%s%d", minutes_west < 0 ? "-" : "",
++                          (int) (ABS (minutes_west) / 60));
++  if (ABS (minutes_west) % 60)
++    g_string_append_printf (out, ":%02d", (int) (ABS (minutes_west) % 60));
++}
++
++/* ",Mm.w.d/hh:mm:ss" for a switch given in seconds since 1978-01-01 (local
++ * wall time). The week is 5 ("last") when no later same weekday fits. */
++static void
++os4_tz_append_rule (GString *out, uint32 secs78)
++{
++  static const int mdays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
++  time_t t = (time_t) secs78 + 252460800; /* 1970 -> 1978 */
++  struct tm tm;
++  int dim, week;
++
++  gmtime_r (&t, &tm);
++  dim = mdays[tm.tm_mon];
++  if (tm.tm_mon == 1 && ((tm.tm_year + 1900) % 4 == 0 &&
++                         ((tm.tm_year + 1900) % 100 != 0 || (tm.tm_year + 1900) % 400 == 0)))
++    dim = 29;
++  week = (tm.tm_mday - 1) / 7 + 1;
++  if (tm.tm_mday + 7 > dim)
++    week = 5;
++  g_string_append_printf (out, ",M%d.%d.%d/%02d:%02d:%02d", tm.tm_mon + 1, week,
++                          tm.tm_wday, tm.tm_hour, tm.tm_min, tm.tm_sec);
++}
++
++/* The system time zone (Prefs/Time, timezone.library) as a POSIX TZ string,
++ * such as "CET-1CEST,M3.5.0/02:00:00,M10.5.0/03:00:00". NULL if unknown. */
++static gchar *
++os4_local_tz_string (void)
++{
++  struct Library *TimezoneBase;
++  struct TimezoneIFace *ITimezone;
++  char std_name[MAX_ZONESIZE] = "", dst_name[MAX_ZONESIZE] = "";
++  int32 off_std = 0, off_dst = 0;
++  uint32 dst_start = 0, dst_end = 0;
++  GString *out;
++
++  TimezoneBase = IExec->OpenLibrary ("timezone.library", 52);
++  if (TimezoneBase == NULL)
++    return NULL;
++  ITimezone = (struct TimezoneIFace *) IExec->GetInterface (TimezoneBase, "main", 1, NULL);
++  if (ITimezone == NULL)
++    {
++      IExec->CloseLibrary (TimezoneBase);
++      return NULL;
++    }
++  /* The name attributes fill caller buffers (not STRPTR pointers). */
++  ITimezone->GetTimezoneAttrs (NULL,
++                               TZA_TimezoneSTD, std_name,
++                               TZA_TimezoneDST, dst_name,
++                               TZA_UTCOffsetSTD, &off_std,
++                               TZA_UTCOffsetDST, &off_dst,
++                               TZA_DSTStart, &dst_start,
++                               TZA_DSTEnd, &dst_end,
++                               TAG_DONE);
++  IExec->DropInterface ((struct Interface *) ITimezone);
++  IExec->CloseLibrary (TimezoneBase);
++
++  out = g_string_new (NULL);
++  os4_tz_append_name (out, std_name, off_std);
++  os4_tz_append_offset (out, off_std);
++  if (off_dst != off_std && dst_start != 0 && dst_end != 0)
++    {
++      os4_tz_append_name (out, dst_name, off_dst);
++      os4_tz_append_offset (out, off_dst);
++      os4_tz_append_rule (out, dst_start);
++      os4_tz_append_rule (out, dst_end);
++    }
++  return g_string_free (out, FALSE);
++}
++
++/* Computed once: the zone is only read at startup on other systems too. */
++static const gchar *
++os4_local_tz (void)
++{
++  static gchar *tz = NULL;
++
++  if (g_once_init_enter_pointer (&tz))
++    {
++      gchar *s = os4_local_tz_string ();
++      g_once_init_leave_pointer (&tz, s != NULL ? s : g_strdup ("UTC"));
++    }
++  return tz;
++}
++#endif /* __amigaos__ */
++
+ /**
+  * g_time_zone_new_identifier:
+  * @identifier: (nullable): a timezone identifier
+@@ -1828,9 +1943,15 @@ g_time_zone_new (const gchar *identifier)
+  *     failure
+  * Since: 2.68
+  */
++
+ GTimeZone *
+ g_time_zone_new_identifier (const gchar *identifier)
+ {
++#ifdef __amigaos__
++  /* No /etc/localtime: the default zone comes from timezone.library. */
++  if (identifier == NULL)
++    identifier = os4_local_tz ();
++#endif
+   GTimeZone *tz = NULL;
+   TimeZoneRule *rules;
+   gint rules_num;
+@@ -2032,6 +2153,11 @@ g_time_zone_new_local (void)
+   const gchar *tzenv = g_getenv ("TZ");
+   GTimeZone *tz;
+ 
++#ifdef __amigaos__
++  if (tzenv == NULL || tzenv[0] == '\0')
++    tzenv = os4_local_tz ();
++#endif
++
+   G_LOCK (tz_local);
+ 
+   /* Is time zone changed and must be flushed? */
+diff --git glib-2.80.4/glib/gutils.c glib-2.80.4/glib/gutils.c
+index bb88c76..cba1dba 100644
+--- glib-2.80.4/glib/gutils.c
++++ glib-2.80.4/glib/gutils.c
+@@ -270,6 +270,17 @@ g_find_program_in_path (const gchar *program)
+   return g_find_program_for_path (program, NULL, NULL);
+ }
+ 
++#ifdef __amigaos__
++/* AmigaOS: "/x" is relative (the parent folder) and "//" is a parent step,
++ * so g_path_is_absolute() and g_build_filename() give wrong answers for
++ * such paths (design note in gamigapath.c) */
++#define FPP_IS_ABSOLUTE(p) g_amiga_path_is_absolute (p)
++#define FPP_JOIN(a, b) g_amiga_path_join ((a), (b))
++#else
++#define FPP_IS_ABSOLUTE(p) g_path_is_absolute (p)
++#define FPP_JOIN(a, b) g_build_filename ((a), (b), NULL)
++#endif
++
+ /**
+  * g_find_program_for_path:
+  * @program: (type filename): a program name in the GLib file name encoding
+@@ -320,17 +331,20 @@ g_find_program_for_path (const char *program,
+   g_return_val_if_fail (program != NULL, NULL);
+ 
+   /* Use the working dir as program path if provided */
+-  if (working_dir && !g_path_is_absolute (program))
++  if (working_dir && !FPP_IS_ABSOLUTE (program))
+     {
+-      program_path = g_build_filename (working_dir, program, NULL);
++      program_path = FPP_JOIN (working_dir, program);
+       program = program_path;
+     }
+ 
+   /* If it is an absolute path, or a relative path including subdirectories,
+    * don't look in PATH.
+    */
+-  if (g_path_is_absolute (program)
++  if (FPP_IS_ABSOLUTE (program)
+       || strchr (original_program, G_DIR_SEPARATOR) != NULL
++#ifdef __amigaos__
++      || strchr (original_program, ':') != NULL
++#endif
+ #ifdef G_OS_WIN32
+       || strchr (original_program, '/') != NULL
+ #endif
+@@ -341,14 +355,14 @@ g_find_program_for_path (const char *program,
+         {
+           gchar *out = NULL;
+ 
+-          if (g_path_is_absolute (program))
++          if (FPP_IS_ABSOLUTE (program))
+             {
+               out = g_strdup (program);
+             }
+           else
+             {
+               char *cwd = g_get_current_dir ();
+-              out = g_build_filename (cwd, program, NULL);
++              out = FPP_JOIN (cwd, program);
+               g_free (cwd);
+             }
+ 
+@@ -360,7 +374,7 @@ g_find_program_for_path (const char *program,
+         {
+           g_clear_pointer (&program_path, g_free);
+ 
+-          if (g_path_is_absolute (original_program))
++          if (FPP_IS_ABSOLUTE (original_program))
+             return NULL;
+         }
+     }
+@@ -372,6 +386,64 @@ g_find_program_for_path (const char *program,
+   else
+     path = original_path;
+ 
++#ifdef __amigaos__
++  /* $PATH is in clib4's format, ':'-separated Unix-style entries (split at
++   * $PATH_SEPARATOR instead when that is set, as clib4 does): translate each
++   * entry to an AmigaOS path (design note in gamigapath.c). A list passed in
++   * by the caller uses ':'. Unset, use clib4's default. Join with
++   * g_amiga_path_join() (g_build_filename() drops parent steps) and tell
++   * absolute paths by their volume name ("/x" is relative here). */
++  {
++    const gchar *separator = NULL;
++    gchar **dirs;
++    gchar *found = NULL;
++    gsize i;
++
++    if (path == NULL)
++      path = "/C:.:/APPDIR:/PROGDIR:/ram:/SDK/C:/SDK/Local/C:";
++    else if (original_path == NULL)
++      separator = g_getenv ("PATH_SEPARATOR");
++    if (path[0] == '\0')
++      {
++        /* an empty $PATH means the current folder (only for $PATH) */
++        dirs = g_new0 (gchar *, 2);
++        dirs[0] = g_strdup ("");
++      }
++    else
++      dirs = g_amiga_search_path_split (path, separator);
++
++    for (i = 0; dirs[i] != NULL && found == NULL; i++)
++      {
++        gchar *candidate = g_amiga_path_join (dirs[i], program);
++
++        if (working_dir && !g_amiga_path_is_absolute (candidate))
++          {
++            gchar *tmp = g_amiga_path_join (working_dir, candidate);
++            g_free (candidate);
++            candidate = tmp;
++          }
++
++        if (g_file_test (candidate, G_FILE_TEST_IS_EXECUTABLE) &&
++            !g_file_test (candidate, G_FILE_TEST_IS_DIR))
++          {
++            if (g_amiga_path_is_absolute (candidate))
++              found = g_strdup (candidate);
++            else
++              {
++                gchar *cwd = g_get_current_dir ();
++                found = g_amiga_path_join (cwd, candidate);
++                g_free (cwd);
++              }
++          }
++        g_free (candidate);
++      }
++
++    g_strfreev (dirs);
++    g_free (program_path);
++    return found;
++  }
++#endif
++
+ #if defined(G_OS_UNIX)
+   if (path == NULL)
+     {
+@@ -877,6 +949,17 @@ g_build_home_dir (void)
+     home_dir = get_windows_directory_root ();
+ #endif /* G_OS_WIN32 */
+ 
++#ifdef __amigaos__
++  /* AmigaOS has no home folder. clib4's user entry gives "/sys", a Unix
++   * spelling that AmigaDOS paths read as relative; use the same place,
++   * SYS:, unless $HOME (ENV:HOME) names another. */
++  if (home_dir == NULL || home_dir[0] == '\0')
++    {
++      g_free (home_dir);
++      home_dir = g_strdup ("SYS:");
++    }
++#endif
++
+   if (home_dir == NULL)
+     {
+       /* If we didn't get it from any of those methods, we will have
+@@ -2684,6 +2767,42 @@ g_win32_get_system_data_dirs_for_module (void (*address_of_function)(void))
+ 
+ #endif
+ 
++#ifdef __amigaos__
++#include <proto/dos.h>
++
++/* Where the installer puts shared data (schemas, icons, translations):
++ * an assign it sets, "GTK:" unless the build defines another name (without
++ * the colon). DECIDED 2026-12-16: an installer assign, with the program's
++ * own drawer as the fallback. */
++#ifndef G_AMIGA_DATA_ASSIGN
++#define G_AMIGA_DATA_ASSIGN "GTK"
++#endif
++
++/* TRUE when NAME is a known assign, volume or device. Looked up in the DOS
++ * list, so a missing one is skipped quietly: touching "GTK:share" without
++ * the assign would bring up an "insert volume" requester. */
++static gboolean
++amiga_dos_name_exists (const char *name)
++{
++  const ULONG flags = LDF_ASSIGNS | LDF_VOLUMES | LDF_DEVICES | LDF_READ;
++  struct DosList *dl = IDOS->LockDosList (flags);
++  gboolean found = IDOS->FindDosEntry (dl, name, flags) != NULL;
++
++  IDOS->UnLockDosList (flags);
++  return found;
++}
++
++/* Default XDG list (clib4 style, see gamigapath.c): the assign's SUBDIR
++ * when the assign exists, then the program's own drawer. */
++static gchar *
++amiga_default_xdg_dirs (const char *subdir)
++{
++  if (amiga_dos_name_exists (G_AMIGA_DATA_ASSIGN))
++    return g_strdup_printf ("/%s/%s:/PROGDIR/%s", G_AMIGA_DATA_ASSIGN, subdir, subdir);
++  return g_strdup_printf ("/PROGDIR/%s", subdir);
++}
++#endif
++
+ static gchar **
+ g_build_system_data_dirs (void)
+ {
+@@ -2695,9 +2814,26 @@ g_build_system_data_dirs (void)
+    */
+ #ifndef G_OS_WIN32
+   if (!data_dirs || !data_dirs[0])
++#ifndef __amigaos__
+     data_dirs = "/usr/local/share/:/usr/share/";
++#else
++    {
++      /* The Unix defaults would name volumes "usr:" and "etc:", and
++       * AmigaOS asks for a missing volume with a requester. */
++      gchar *def = amiga_default_xdg_dirs ("share");
++
++      data_dir_vector = g_amiga_search_path_split (def, NULL);
++      g_free (def);
++    }
++#endif
+ 
++#ifdef __amigaos__
++  /* clib4-style list: translate each entry (design note in gamigapath.c) */
++  if (data_dir_vector == NULL)
++    data_dir_vector = g_amiga_search_path_split (data_dirs, NULL);
++#else
+   data_dir_vector = g_strsplit (data_dirs, G_SEARCHPATH_SEPARATOR_S, 0);
++#endif
+ #else
+   if (!data_dirs || !data_dirs[0])
+     data_dir_vector = g_strdupv ((gchar **) g_win32_get_system_data_dirs_for_module_real (NULL));
+@@ -2792,9 +2928,25 @@ g_build_system_config_dirs (void)
+     }
+ #else
+   if (!conf_dirs || !conf_dirs[0])
++#ifndef __amigaos__
+     conf_dirs = "/etc/xdg";
++#else
++    {
++      /* see g_build_system_data_dirs() */
++      gchar *def = amiga_default_xdg_dirs ("etc/xdg");
++
++      conf_dir_vector = g_amiga_search_path_split (def, NULL);
++      g_free (def);
++    }
++#endif
+ 
++#ifdef __amigaos__
++  /* clib4-style list: translate each entry (design note in gamigapath.c) */
++  if (conf_dir_vector == NULL)
++    conf_dir_vector = g_amiga_search_path_split (conf_dirs, NULL);
++#else
+   conf_dir_vector = g_strsplit (conf_dirs, G_SEARCHPATH_SEPARATOR_S, 0);
++#endif
+ #endif
+ 
+   return g_steal_pointer (&conf_dir_vector);
+diff --git glib-2.80.4/glib/gutils.h glib-2.80.4/glib/gutils.h
+index efc6914..6cfe62a 100644
+--- glib-2.80.4/glib/gutils.h
++++ glib-2.80.4/glib/gutils.h
+@@ -474,6 +474,25 @@ DllMain (HINSTANCE hinstDLL,						\
+ } GLIB_DEPRECATED_MACRO_IN_2_26
+ #endif /* G_PLATFORM_WIN32 */
+ 
++#ifdef __amigaos__
++/* AmigaOS: path lists ($PATH, $XDG_DATA_DIRS, ...) keep clib4's format,
++ * ':'-separated Unix-style entries. Code that splits or builds such a list
++ * itself must translate each entry with these: see the design note in
++ * glib/gamigapath.c. */
++GLIB_AVAILABLE_IN_ALL
++gchar  *g_amiga_path_from_search_path_entry (const gchar *entry);
++GLIB_AVAILABLE_IN_ALL
++gchar  *g_amiga_path_to_search_path_entry   (const gchar *path);
++GLIB_AVAILABLE_IN_ALL
++gchar **g_amiga_search_path_split           (const gchar *search_path,
++                                             const gchar *separator);
++GLIB_AVAILABLE_IN_ALL
++gchar   *g_amiga_path_join                  (const gchar *dir,
++                                             const gchar *name);
++GLIB_AVAILABLE_IN_ALL
++gboolean g_amiga_path_is_absolute           (const gchar *path);
++#endif
++
+ G_END_DECLS
+ 
+ #endif /* __G_UTILS_H__ */
+diff --git glib-2.80.4/glib/libcharset/localcharset.c glib-2.80.4/glib/libcharset/localcharset.c
+index ab3a267..24bc2b0 100644
 --- glib-2.80.4/glib/libcharset/localcharset.c
 +++ glib-2.80.4/glib/libcharset/localcharset.c
 @@ -23,6 +23,9 @@
@@ -609,7 +2870,7 @@ diff -ruN gA/glib-2.80.4/glib/libcharset/localcharset.c gB/glib-2.80.4/glib/libc
  
  #include <stddef.h>
  #include <stdio.h>
-@@ -281,6 +284,11 @@
+@@ -281,6 +284,11 @@ _g_locale_charset_raw (void)
  {
    const char *codeset;
  
@@ -621,42 +2882,334 @@ diff -ruN gA/glib-2.80.4/glib/libcharset/localcharset.c gB/glib-2.80.4/glib/libc
  #if !(defined WIN32_NATIVE || defined OS2)
  
  # if HAVE_LANGINFO_CODESET
-diff -ruN gA/glib-2.80.4/glib/meson.build gB/glib-2.80.4/glib/meson.build
+diff --git glib-2.80.4/glib/meson.build glib-2.80.4/glib/meson.build
+index d2efeba..307feff 100644
 --- glib-2.80.4/glib/meson.build
 +++ glib-2.80.4/glib/meson.build
-@@ -355,6 +355,11 @@
+@@ -355,6 +355,13 @@ glib_sources += files(
  
  platform_deps = []
  
 +if host_system == 'amigaos'
 +  # iconv() through codesets.library: clib4's iconv_open() fails for every character set
 +  glib_sources += files('giconv-amiga.c')
++  # path lists in clib4's format, translated per entry (see gamigapath.c)
++  glib_sources += files('gamigapath.c')
 +endif
 +
  if host_system == 'windows'
    if glib_build_shared
      glib_win_rc = configure_file(
-diff -ruN gA/glib-2.80.4/meson.build gB/glib-2.80.4/meson.build
+diff --git glib-2.80.4/glib/tests/spawn-path-search-helper.c glib-2.80.4/glib/tests/spawn-path-search-helper.c
+index 983b48b..cc792c7 100644
+--- glib-2.80.4/glib/tests/spawn-path-search-helper.c
++++ glib-2.80.4/glib/tests/spawn-path-search-helper.c
+@@ -117,7 +117,18 @@ main (int    argc,
+     }
+ 
+   if (set_path_in_envp != NULL)
+-    envp = g_environ_setenv (envp, "PATH", set_path_in_envp, TRUE);
++    {
++#ifdef __amigaos__
++      /* the caller passes an AmigaOS folder; a path list holds Unix-style
++       * entries on AmigaOS (glib/gamigapath.c) */
++      gchar *entry = g_amiga_path_to_search_path_entry (set_path_in_envp);
++
++      envp = g_environ_setenv (envp, "PATH", entry, TRUE);
++      g_free (entry);
++#else
++      envp = g_environ_setenv (envp, "PATH", set_path_in_envp, TRUE);
++#endif
++    }
+ 
+   if (unset_path_in_envp)
+     envp = g_environ_unsetenv (envp, "PATH");
+diff --git glib-2.80.4/glib/tests/spawn-path-search.c glib-2.80.4/glib/tests/spawn-path-search.c
+index 1b0d068..25e4a06 100644
+--- glib-2.80.4/glib/tests/spawn-path-search.c
++++ glib-2.80.4/glib/tests/spawn-path-search.c
+@@ -25,6 +25,32 @@
+ #include <sys/wait.h>
+ #endif
+ 
++#ifdef __amigaos__
++/* On AmigaOS a path list holds Unix-style entries (glib/gamigapath.c): a
++ * caller must translate an AmigaOS folder before putting it into PATH. */
++static gchar *
++path_entry (const gchar *dir)
++{
++  return g_amiga_path_to_search_path_entry (dir);
++}
++#else
++static gchar *
++path_entry (const gchar *dir)
++{
++  return g_strdup (dir);
++}
++#endif
++
++static gchar **
++set_path (gchar **envp, const gchar *dir)
++{
++  gchar *entry = path_entry (dir);
++
++  envp = g_environ_setenv (envp, "PATH", entry, TRUE);
++  g_free (entry);
++  return envp;
++}
++
+ static gboolean
+ skip_win32 (void)
+ {
+@@ -54,7 +80,7 @@ test_do_not_search (void)
+   if (skip_win32 ())
+     return;
+ 
+-  envp = g_environ_setenv (envp, "PATH", subdir, TRUE);
++  envp = set_path (envp, subdir);
+ 
+   g_ptr_array_add (argv,
+                    g_test_build_filename (G_TEST_BUILT, "spawn-path-search-helper", NULL));
+@@ -109,7 +135,7 @@ test_search_path (void)
+   if (skip_win32 ())
+     return;
+ 
+-  envp = g_environ_setenv (envp, "PATH", subdir, TRUE);
++  envp = set_path (envp, subdir);
+ 
+   g_ptr_array_add (argv,
+                    g_test_build_filename (G_TEST_BUILT, "spawn-path-search-helper", NULL));
+@@ -165,7 +191,7 @@ test_search_path_from_envp (void)
+   if (skip_win32 ())
+     return;
+ 
+-  envp = g_environ_setenv (envp, "PATH", here, TRUE);
++  envp = set_path (envp, here);
+ 
+   g_ptr_array_add (argv,
+                    g_test_build_filename (G_TEST_BUILT, "spawn-path-search-helper", NULL));
+@@ -223,7 +249,7 @@ test_search_path_ambiguous (void)
+   if (skip_win32 ())
+     return;
+ 
+-  envp = g_environ_setenv (envp, "PATH", here, TRUE);
++  envp = set_path (envp, here);
+ 
+   g_ptr_array_add (argv,
+                    g_test_build_filename (G_TEST_BUILT, "spawn-path-search-helper", NULL));
+@@ -359,7 +385,7 @@ test_search_path_fallback_in_envp (void)
+       return;
+     }
+ 
+-  envp = g_environ_setenv (envp, "PATH", subdir, TRUE);
++  envp = set_path (envp, subdir);
+ 
+   g_ptr_array_add (argv,
+                    g_test_build_filename (G_TEST_BUILT, "spawn-path-search-helper", NULL));
+@@ -423,7 +449,13 @@ test_search_path_heap_allocation (void)
+   placeholder[sizeof (placeholder) - 1] = '\0';
+   /* Force search_path_buffer to be heap-allocated */
+   long_dir = g_test_build_filename (G_TEST_BUILT, "path-test-subdir", placeholder, NULL);
+-  long_path = g_strjoin (G_SEARCHPATH_SEPARATOR_S, subdir, long_dir, NULL);
++  {
++    gchar *e1 = path_entry (subdir), *e2 = path_entry (long_dir);
++
++    long_path = g_strjoin (G_SEARCHPATH_SEPARATOR_S, e1, e2, NULL);
++    g_free (e1);
++    g_free (e2);
++  }
+   envp = g_environ_setenv (envp, "PATH", long_path, TRUE);
+   g_free (long_path);
+   g_free (long_dir);
+diff --git glib-2.80.4/glib/tests/testing.c glib-2.80.4/glib/tests/testing.c
+index c4179eb..3e220a4 100644
+--- glib-2.80.4/glib/tests/testing.c
++++ glib-2.80.4/glib/tests/testing.c
+@@ -295,7 +295,7 @@ test_timer (void)
+   g_test_maximized_result (5, "bogus-quantity: %ddummies", 5); /* simple API test */
+ }
+ 
+-#ifdef G_OS_UNIX
++#if defined (G_OS_UNIX) && !defined (__amigaos4__)  /* no fork() on AmigaOS */
+ G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+ 
+ /* fork out for a failing test */
+@@ -2905,7 +2905,7 @@ main (int   argc,
+   if (g_test_perf())
+     g_test_add_func ("/misc/timer", test_timer);
+ 
+-#ifdef G_OS_UNIX
++#if defined (G_OS_UNIX) && !defined (__amigaos4__)  /* no fork() on AmigaOS */
+   g_test_add_func ("/forking/fail assertion", test_fork_fail);
+   g_test_add_func ("/forking/patterns", test_fork_patterns);
+   if (g_test_slow())
+diff --git glib-2.80.4/glib/tests/utils.c glib-2.80.4/glib/tests/utils.c
+index e71d9a6..61fc6f4 100644
+--- glib-2.80.4/glib/tests/utils.c
++++ glib-2.80.4/glib/tests/utils.c
+@@ -513,6 +513,19 @@ find_program_for_path (const char *program,
+                        const char *path,
+                        const char *working_dir)
+ {
++#ifdef __amigaos__
++  /* The tests pass a single AmigaOS folder ("T:x/sub-path") as the path
++   * list; on AmigaOS list entries are Unix-style (glib/gamigapath.c), so a
++   * caller must translate it. Lists such as "::" are left as they are. */
++  if (path != NULL && path[0] != ':' && g_amiga_path_is_absolute (path))
++    {
++      gchar *entry = g_amiga_path_to_search_path_entry (path);
++      char *found = GLIB_PRIVATE_CALL(g_find_program_for_path) (program, entry, working_dir);
++
++      g_free (entry);
++      return found;
++    }
++#endif
+   return GLIB_PRIVATE_CALL(g_find_program_for_path) (program, path, working_dir);
+ }
+ 
+@@ -552,6 +565,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder reads "RAM Disk:T/..." where the test built "T:..." */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -561,6 +578,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder reads "RAM Disk:T/..." where the test built "T:..." */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -570,6 +591,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder reads "RAM Disk:T/..." where the test built "T:..." */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -579,6 +604,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder reads "RAM Disk:T/..." where the test built "T:..." */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -594,6 +623,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder reads "RAM Disk:T/..." where the test built "T:..." */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -609,6 +642,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder reads "RAM Disk:T/..." where the test built "T:..." */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -623,6 +660,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder reads "RAM Disk:T/..." where the test built "T:..." */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -631,7 +672,7 @@ test_find_program_for_path (void)
+   g_assert_null (find_program_for_path (command_to_find,
+     G_SEARCHPATH_SEPARATOR_S "other-sub-path" G_SEARCHPATH_SEPARATOR_S, tmp));
+ 
+-#ifdef G_OS_UNIX
++#if defined (G_OS_UNIX) && !defined (__amigaos__)  /* no sh on AmigaOS */
+   found_path = find_program_for_path ("sh", NULL, tmp);
+   g_assert_nonnull (found_path);
+   g_clear_pointer (&found_path, g_free);
+@@ -869,13 +910,32 @@ test_xdg_dirs (void)
+ 
+   xdg = (gchar *)g_getenv ("XDG_CONFIG_DIRS");
+   if (!xdg)
++#ifdef __amigaos__
++    /* the port's default: GTK:etc/xdg when the installer assigned GTK:,
++     * then PROGDIR:etc/xdg (glib/gutils.c) */
++    xdg = g_str_has_prefix (g_get_system_config_dirs ()[0], "GTK:")
++          ? "/GTK/etc/xdg:/PROGDIR/etc/xdg" : "/PROGDIR/etc/xdg";
++#else
+     xdg = "/etc/xdg";
++#endif
+ 
+   dirs = g_get_system_config_dirs ();
+ 
+   s = g_strjoinv (":", (gchar **)dirs);
+ 
++#ifdef __amigaos__
++  /* the entries are translated to AmigaOS paths (glib/gamigapath.c) */
++  {
++    gchar **want = g_amiga_search_path_split (xdg, NULL);
++    gchar *w = g_strjoinv (":", want);
++
++    g_assert_cmpstr (s, ==, w);
++    g_free (w);
++    g_strfreev (want);
++  }
++#else
+   g_assert_cmpstr (s, ==, xdg);
++#endif
+ 
+   g_free (s);
+ }
+diff --git glib-2.80.4/meson.build glib-2.80.4/meson.build
+index 85e24aa..16a2dd2 100644
 --- glib-2.80.4/meson.build
 +++ glib-2.80.4/meson.build
-@@ -2569,10 +2569,18 @@
- subdir('glib')
- subdir('gobject')
+@@ -2166,6 +2166,9 @@ if host_system == 'windows'
+   # We have a #include "win_iconv.c" in gconvert.c on Windows, so we don't need
+   # any external library for it
+   libiconv = []
++elif host_system == 'amigaos'
++  # clib4's built-in iconv is too limited; giconv-amiga.c calls GNU libiconv
++  libiconv = cc.find_library('iconv')
+ else
+   libiconv = dependency('iconv')
+ endif
+@@ -2571,8 +2574,12 @@ subdir('gobject')
  subdir('gthread')
--subdir('gmodule')
--subdir('gio')
+ subdir('gmodule')
+ subdir('gio')
 -subdir('girepository')
 -subdir('fuzzing')
-+if host_system != 'amigaos'  # shortcut: gmodule/gio not needed by irssi; gio needs fstatat/mounts
-+  subdir('gmodule')
-+endif
-+if host_system != 'amigaos'
-+  subdir('gio')
-+endif
-+if host_system != 'amigaos'  # shortcut: depends on gmodule
++if host_system != 'amigaos'  # shortcut: not needed on AmigaOS
 +  subdir('girepository')
 +endif
-+if host_system != 'amigaos'  # shortcut: depends on gmodule
++if host_system != 'amigaos'  # shortcut: not needed on AmigaOS
 +  subdir('fuzzing')
 +endif
  subdir('tests')
