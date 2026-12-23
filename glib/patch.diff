@@ -802,6 +802,86 @@ diff -ruN gA/glib-2.80.4/glib/gtestutils.c gB/glib-2.80.4/glib/gtestutils.c
    int stdout_pipe[2] = { -1, -1 };
    int stderr_pipe[2] = { -1, -1 };
    int errsv;
+diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
+--- glib-2.80.4/glib/gutils.c
++++ glib-2.80.4/glib/gutils.c
+@@ -1860,6 +1860,36 @@ g_set_user_dirs (const gchar *first_dir_type,
+   G_UNLOCK (g_utils_global);
+ }
+ 
++#ifdef __amigaos__
++/* Without $HOME and a DIR= in the user entry, HOME_DIR is clib4's default,
++ * "/sys". Only clib4's Unix path mode reads that as SYS:. In AmigaDOS names it
++ * is the folder "sys" in the parent of the current folder, so a program's
++ * settings would depend on where it was started. Use SYS: for the user's
++ * settings folder DIR then, unless DIR exists already. Nothing changes in Unix
++ * path mode, where "/sys" and "SYS:" are the same folder.
++ * g_get_home_dir() still returns "/sys": programs append "/name" to it, and
++ * "SYS:/name" would be the parent of SYS:. Takes ownership of DIR. */
++static gchar *
++amiga_user_dir (const gchar *home_dir,
++                gchar       *dir)
++{
++  struct stat unix_sys, sys;
++  gchar *sys_dir;
++
++  if (g_getenv ("HOME") != NULL || strcmp (home_dir, "/sys") != 0 ||
++      g_file_test (dir, G_FILE_TEST_IS_DIR))
++    return dir;
++
++  if (stat ("/sys", &unix_sys) == 0 && stat ("SYS:", &sys) == 0 &&
++      unix_sys.st_dev == sys.st_dev && unix_sys.st_ino == sys.st_ino)
++    return dir;
++
++  sys_dir = g_strconcat ("SYS:", dir + strlen ("/sys/"), NULL);
++  g_free (dir);
++  return sys_dir;
++}
++#endif
++
+ static gchar *
+ g_build_user_data_dir (void)
+ {
+@@ -1877,6 +1907,9 @@ g_build_user_data_dir (void)
+       gchar *home_dir = g_build_home_dir ();
+       g_free (data_dir);
+       data_dir = g_build_filename (home_dir, ".local", "share", NULL);
++#ifdef __amigaos__
++      data_dir = amiga_user_dir (home_dir, data_dir);
++#endif
+       g_free (home_dir);
+     }
+ 
+@@ -1941,6 +1974,9 @@ g_build_user_config_dir (void)
+     {
+       gchar *home_dir = g_build_home_dir ();
+       config_dir = g_build_filename (home_dir, ".config", NULL);
++#ifdef __amigaos__
++      config_dir = amiga_user_dir (home_dir, config_dir);
++#endif
+       g_free (home_dir);
+     }
+ 
+@@ -2004,6 +2040,9 @@ g_build_user_cache_dir (void)
+     {
+       gchar *home_dir = g_build_home_dir ();
+       cache_dir = g_build_filename (home_dir, ".cache", NULL);
++#ifdef __amigaos__
++      cache_dir = amiga_user_dir (home_dir, cache_dir);
++#endif
+       g_free (home_dir);
+     }
+ 
+@@ -2066,6 +2105,9 @@ g_build_user_state_dir (void)
+     {
+       gchar *home_dir = g_build_home_dir ();
+       state_dir = g_build_filename (home_dir, ".local/state", NULL);
++#ifdef __amigaos__
++      state_dir = amiga_user_dir (home_dir, state_dir);
++#endif
+       g_free (home_dir);
+     }
+ 
 diff -ruN gA/glib-2.80.4/glib/libcharset/localcharset.c gB/glib-2.80.4/glib/libcharset/localcharset.c
 --- glib-2.80.4/glib/libcharset/localcharset.c
 +++ glib-2.80.4/glib/libcharset/localcharset.c
@@ -842,6 +922,88 @@ diff -ruN gA/glib-2.80.4/glib/meson.build gB/glib-2.80.4/glib/meson.build
  if host_system == 'windows'
    if glib_build_shared
      glib_win_rc = configure_file(
+diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
+--- glib-2.80.4/glib/tests/utils.c
++++ glib-2.80.4/glib/tests/utils.c
+@@ -37,6 +37,7 @@
+ #include <stdarg.h>
+ #ifdef G_OS_UNIX
+ #include <sys/utsname.h>
++#include <unistd.h>  /* clib4 declares realpath() here */
+ #endif
+ #ifdef G_OS_WIN32
+ #include <windows.h>
+@@ -814,6 +815,19 @@ test_hostname (void)
+ }
+ 
+ #ifdef G_OS_UNIX
++/* The path that the settings folder DIR should have, NAME in the home folder */
++static gchar *
++expected_user_dir (const gchar *dir, const gchar *name)
++{
++#ifdef __amigaos__
++  /* SYS: takes the place of clib4's default home, "/sys", if DIR is new */
++  if (g_getenv ("HOME") == NULL && strcmp (g_get_home_dir (), "/sys") == 0 &&
++      g_str_has_prefix (dir, "SYS:"))
++    return g_strconcat ("SYS:", name, NULL);
++#endif
++  return g_build_filename (g_get_home_dir (), name, NULL);
++}
++
+ static void
+ test_xdg_dirs (void)
+ {
+@@ -822,38 +836,38 @@ test_xdg_dirs (void)
+   const gchar * const *dirs;
+   gchar *s;
+ 
++  dir = g_get_user_config_dir ();
++
+   xdg = g_strdup (g_getenv ("XDG_CONFIG_HOME"));
+   if (!xdg)
+-    xdg = g_build_filename (g_get_home_dir (), ".config", NULL);
+-
+-  dir = g_get_user_config_dir ();
++    xdg = expected_user_dir (dir, ".config");
+ 
+   g_assert_cmpstr (dir, ==, xdg);
+   g_free (xdg);
+ 
++  dir = g_get_user_data_dir ();
++
+   xdg = g_strdup (g_getenv ("XDG_DATA_HOME"));
+   if (!xdg)
+-    xdg = g_build_filename (g_get_home_dir (), ".local", "share", NULL);
+-
+-  dir = g_get_user_data_dir ();
++    xdg = expected_user_dir (dir, ".local/share");
+ 
+   g_assert_cmpstr (dir, ==, xdg);
+   g_free (xdg);
+ 
++  dir = g_get_user_cache_dir ();
++
+   xdg = g_strdup (g_getenv ("XDG_CACHE_HOME"));
+   if (!xdg)
+-    xdg = g_build_filename (g_get_home_dir (), ".cache", NULL);
+-
+-  dir = g_get_user_cache_dir ();
++    xdg = expected_user_dir (dir, ".cache");
+ 
+   g_assert_cmpstr (dir, ==, xdg);
+   g_free (xdg);
+ 
++  dir = g_get_user_state_dir ();
++
+   xdg = g_strdup (g_getenv ("XDG_STATE_HOME"));
+   if (!xdg)
+-    xdg = g_build_filename (g_get_home_dir (), ".local/state", NULL);
+-
+-  dir = g_get_user_state_dir ();
++    xdg = expected_user_dir (dir, ".local/state");
+ 
+   g_assert_cmpstr (dir, ==, xdg);
+   g_free (xdg);
 diff -ruN gA/glib-2.80.4/meson.build gB/glib-2.80.4/meson.build
 --- glib-2.80.4/meson.build
 +++ glib-2.80.4/meson.build
