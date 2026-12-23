@@ -816,7 +816,25 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  /**
   * g_memmove: 
   * @dest: the destination address to copy the bytes to.
-@@ -1860,6 +1864,44 @@ g_set_user_dirs (const gchar *first_dir_type,
+@@ -884,6 +888,17 @@ g_build_home_dir (void)
+        */
+       UserDatabaseEntry *entry = g_get_user_database_entry ();
+       home_dir = g_strdup (entry->home_dir);
++
++#ifdef __amigaos__
++      /* clib4 names its default home folder "/sys", newer versions "SYS:".
++       * Keep "/sys": programs append "/name" to the home folder, and
++       * "SYS:/name" would be the parent of SYS:. */
++      if (g_strcmp0 (home_dir, "SYS:") == 0)
++        {
++          g_free (home_dir);
++          home_dir = g_strdup ("/sys");
++        }
++#endif
+     }
+ 
+   /* If we have been denied access to /etc/passwd (for example, by an
+@@ -1860,6 +1875,43 @@ g_set_user_dirs (const gchar *first_dir_type,
    G_UNLOCK (g_utils_global);
  }
  
@@ -836,9 +854,8 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
 + * is the folder "sys" in the parent of the current folder, so a program's
 + * settings would depend on where it was started. Use SYS: for the user's
 + * settings folder DIR then, unless DIR exists already. Nothing changes in Unix
-+ * path mode, where "/sys" and "SYS:" are the same folder.
-+ * g_get_home_dir() still returns "/sys": programs append "/name" to it, and
-+ * "SYS:/name" would be the parent of SYS:. Takes ownership of DIR. */
++ * path mode, where "/sys" and "SYS:" are the same folder. Takes ownership of
++ * DIR. */
 +static gchar *
 +amiga_user_dir (const gchar *home_dir,
 +                gchar       *dir)
@@ -861,7 +878,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  static gchar *
  g_build_user_data_dir (void)
  {
-@@ -1877,6 +1919,9 @@ g_build_user_data_dir (void)
+@@ -1877,6 +1929,9 @@ g_build_user_data_dir (void)
        gchar *home_dir = g_build_home_dir ();
        g_free (data_dir);
        data_dir = g_build_filename (home_dir, ".local", "share", NULL);
@@ -871,7 +888,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
-@@ -1941,6 +1986,9 @@ g_build_user_config_dir (void)
+@@ -1941,6 +1996,9 @@ g_build_user_config_dir (void)
      {
        gchar *home_dir = g_build_home_dir ();
        config_dir = g_build_filename (home_dir, ".config", NULL);
@@ -881,7 +898,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
-@@ -2004,6 +2052,9 @@ g_build_user_cache_dir (void)
+@@ -2004,6 +2062,9 @@ g_build_user_cache_dir (void)
      {
        gchar *home_dir = g_build_home_dir ();
        cache_dir = g_build_filename (home_dir, ".cache", NULL);
@@ -891,7 +908,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
-@@ -2066,6 +2117,9 @@ g_build_user_state_dir (void)
+@@ -2066,6 +2127,9 @@ g_build_user_state_dir (void)
      {
        gchar *home_dir = g_build_home_dir ();
        state_dir = g_build_filename (home_dir, ".local/state", NULL);
@@ -901,7 +918,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
-@@ -2684,6 +2738,92 @@ g_win32_get_system_data_dirs_for_module (void (*address_of_function)(void))
+@@ -2684,6 +2748,92 @@ g_win32_get_system_data_dirs_for_module (void (*address_of_function)(void))
  
  #endif
  
@@ -994,7 +1011,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  static gchar **
  g_build_system_data_dirs (void)
  {
-@@ -2693,7 +2833,9 @@ g_build_system_data_dirs (void)
+@@ -2693,7 +2843,9 @@ g_build_system_data_dirs (void)
    /* These checks are the same as the ones that g_win32_get_system_data_dirs_for_module()
     * does. Please keep them in sync.
     */
@@ -1005,7 +1022,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
    if (!data_dirs || !data_dirs[0])
      data_dirs = "/usr/local/share/:/usr/share/";
  
-@@ -2719,6 +2861,14 @@ g_build_system_data_dirs (void)
+@@ -2719,6 +2871,14 @@ g_build_system_data_dirs (void)
   * [XDG Base Directory Specification](http://www.freedesktop.org/Standards/basedir-spec)
   * In this case the list of directories retrieved will be `XDG_DATA_DIRS`.
   *
@@ -1020,7 +1037,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
   * On Windows it follows XDG Base Directory Specification if `XDG_DATA_DIRS` is defined.
   * If `XDG_DATA_DIRS` is undefined,
   * the first elements in the list are the Application Data
-@@ -2790,6 +2940,8 @@ g_build_system_config_dirs (void)
+@@ -2790,6 +2950,8 @@ g_build_system_config_dirs (void)
  
        g_free (special_conf_dirs);
      }
@@ -1029,7 +1046,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  #else
    if (!conf_dirs || !conf_dirs[0])
      conf_dirs = "/etc/xdg";
-@@ -2811,6 +2963,14 @@ g_build_system_config_dirs (void)
+@@ -2811,6 +2973,14 @@ g_build_system_config_dirs (void)
   * [XDG Base Directory Specification](http://www.freedesktop.org/Standards/basedir-spec).
   * In this case the list of directories retrieved will be `XDG_CONFIG_DIRS`.
   *
