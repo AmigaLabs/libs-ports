@@ -805,11 +805,32 @@ diff -ruN gA/glib-2.80.4/glib/gtestutils.c gB/glib-2.80.4/glib/gtestutils.c
 diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
 --- glib-2.80.4/glib/gutils.c
 +++ glib-2.80.4/glib/gutils.c
-@@ -1860,6 +1860,36 @@ g_set_user_dirs (const gchar *first_dir_type,
+@@ -98,6 +98,10 @@
+ #include <langinfo.h>
+ #endif
+ 
++#ifdef __amigaos__
++#include <proto/dos.h>
++#endif
++
+ /**
+  * g_memmove: 
+  * @dest: the destination address to copy the bytes to.
+@@ -1860,6 +1864,44 @@ g_set_user_dirs (const gchar *first_dir_type,
    G_UNLOCK (g_utils_global);
  }
  
 +#ifdef __amigaos__
++/* Whether clib4 is in Unix path mode, where "/sys" and "SYS:" are the same */
++static gboolean
++amiga_unix_paths (void)
++{
++  struct stat unix_sys, sys;
++
++  return stat ("/sys", &unix_sys) == 0 && stat ("SYS:", &sys) == 0 &&
++         unix_sys.st_dev == sys.st_dev && unix_sys.st_ino == sys.st_ino;
++}
++
 +/* Without $HOME and a DIR= in the user entry, HOME_DIR is clib4's default,
 + * "/sys". Only clib4's Unix path mode reads that as SYS:. In AmigaDOS names it
 + * is the folder "sys" in the parent of the current folder, so a program's
@@ -822,15 +843,13 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
 +amiga_user_dir (const gchar *home_dir,
 +                gchar       *dir)
 +{
-+  struct stat unix_sys, sys;
 +  gchar *sys_dir;
 +
 +  if (g_getenv ("HOME") != NULL || strcmp (home_dir, "/sys") != 0 ||
 +      g_file_test (dir, G_FILE_TEST_IS_DIR))
 +    return dir;
 +
-+  if (stat ("/sys", &unix_sys) == 0 && stat ("SYS:", &sys) == 0 &&
-+      unix_sys.st_dev == sys.st_dev && unix_sys.st_ino == sys.st_ino)
++  if (amiga_unix_paths ())
 +    return dir;
 +
 +  sys_dir = g_strconcat ("SYS:", dir + strlen ("/sys/"), NULL);
@@ -842,7 +861,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  static gchar *
  g_build_user_data_dir (void)
  {
-@@ -1877,6 +1907,9 @@ g_build_user_data_dir (void)
+@@ -1877,6 +1919,9 @@ g_build_user_data_dir (void)
        gchar *home_dir = g_build_home_dir ();
        g_free (data_dir);
        data_dir = g_build_filename (home_dir, ".local", "share", NULL);
@@ -852,7 +871,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
-@@ -1941,6 +1974,9 @@ g_build_user_config_dir (void)
+@@ -1941,6 +1986,9 @@ g_build_user_config_dir (void)
      {
        gchar *home_dir = g_build_home_dir ();
        config_dir = g_build_filename (home_dir, ".config", NULL);
@@ -862,7 +881,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
-@@ -2004,6 +2040,9 @@ g_build_user_cache_dir (void)
+@@ -2004,6 +2052,9 @@ g_build_user_cache_dir (void)
      {
        gchar *home_dir = g_build_home_dir ();
        cache_dir = g_build_filename (home_dir, ".cache", NULL);
@@ -872,7 +891,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
-@@ -2066,6 +2105,9 @@ g_build_user_state_dir (void)
+@@ -2066,6 +2117,9 @@ g_build_user_state_dir (void)
      {
        gchar *home_dir = g_build_home_dir ();
        state_dir = g_build_filename (home_dir, ".local/state", NULL);
@@ -882,6 +901,149 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
+@@ -2684,6 +2738,92 @@ g_win32_get_system_data_dirs_for_module (void (*address_of_function)(void))
+ 
+ #endif
+ 
++#ifdef __amigaos__
++/* "/Vol/x" as an AmigaDOS path, "Vol:x", or NULL if DIR is no such path or
++ * there is no volume, assign or device "Vol:". That is looked up in the DOS
++ * list: a file call would ask the user to insert the missing volume. */
++static gchar *
++amiga_dir_from_unix (const gchar *dir)
++{
++  const uint32 flags = LDF_VOLUMES | LDF_ASSIGNS | LDF_DEVICES | LDF_READ;
++  gboolean found = FALSE;
++  gchar *canon, *volume, *path = NULL;
++  const gchar *rest;
++
++  if (dir[0] != '/')
++    return NULL;
++
++  canon = g_canonicalize_filename (dir, NULL);
++  rest = canon + strspn (canon, "/");
++  volume = g_strndup (rest, strcspn (rest, "/"));
++  rest += strlen (volume);
++
++  if (g_ascii_strcasecmp (volume, "PROGDIR") == 0)
++    /* not in the DOS list, and a resident program has none */
++    found = IDOS->GetProgramDir () != 0;
++  else if (volume[0] != '\0')
++    {
++      struct DosList *list = IDOS->LockDosList (flags);
++
++      found = IDOS->FindDosEntry (list, volume, flags) != NULL;
++      IDOS->UnLockDosList (flags);
++    }
++
++  if (found)
++    path = g_strconcat (volume, ":", rest[0] == '/' ? rest + 1 : rest, NULL);
++
++  g_free (volume);
++  g_free (canon);
++  return path;
++}
++
++/* The folders in LIST, a ':'-separated list with Unix-style entries as in
++ * clib4's $PATH. AmigaDOS reads "/Vol/x" as "Vol/x" in the parent of the
++ * current folder, so "Vol:x" is used if there is a "Vol:". In Unix path mode
++ * clib4 does that itself, and the entries stay as they are.
++ *
++ * Without LIST: DEFAULTS, SUBDIR in GTK: (an assign for shared data) and
++ * SUBDIR in the program's folder, each only if its volume exists. One of the
++ * DEFAULTS that AmigaDOS finds from the current folder is kept, too. */
++static gchar **
++amiga_system_dirs (const gchar *list, const gchar *defaults, const gchar *subdir)
++{
++  gboolean unix_paths = amiga_unix_paths ();
++  gboolean use_defaults = list == NULL || list[0] == '\0';
++  gchar *default_list = NULL;
++  gchar **dirs;
++  gsize i, n = 0;
++
++  if (use_defaults)
++    list = default_list = g_strconcat (defaults, ":/GTK/", subdir, ":/PROGDIR/", subdir, NULL);
++
++  dirs = g_strsplit (list, G_SEARCHPATH_SEPARATOR_S, 0);
++  for (i = 0; dirs[i] != NULL; i++)
++    {
++      gchar *dir = dirs[i];
++      gchar *amiga_dir = amiga_dir_from_unix (dir);
++
++      if (amiga_dir != NULL && !unix_paths)
++        {
++          dirs[n++] = g_steal_pointer (&amiga_dir);
++          g_free (dir);
++        }
++      else if (!use_defaults || amiga_dir != NULL ||
++               (!unix_paths && strstr (defaults, dir) != NULL &&
++                g_file_test (dir, G_FILE_TEST_IS_DIR)))
++        dirs[n++] = dir;
++      else
++        g_free (dir);
++
++      g_free (amiga_dir);
++    }
++  dirs[n] = NULL;
++
++  g_free (default_list);
++  return dirs;
++}
++#endif
++
+ static gchar **
+ g_build_system_data_dirs (void)
+ {
+@@ -2693,7 +2833,9 @@ g_build_system_data_dirs (void)
+   /* These checks are the same as the ones that g_win32_get_system_data_dirs_for_module()
+    * does. Please keep them in sync.
+    */
+-#ifndef G_OS_WIN32
++#ifdef __amigaos__
++  data_dir_vector = amiga_system_dirs (data_dirs, "/usr/local/share/:/usr/share/", "share");
++#elif !defined (G_OS_WIN32)
+   if (!data_dirs || !data_dirs[0])
+     data_dirs = "/usr/local/share/:/usr/share/";
+ 
+@@ -2719,6 +2861,14 @@ g_build_system_data_dirs (void)
+  * [XDG Base Directory Specification](http://www.freedesktop.org/Standards/basedir-spec)
+  * In this case the list of directories retrieved will be `XDG_DATA_DIRS`.
+  *
++ * On AmigaOS an entry `/Vol/x` of `XDG_DATA_DIRS` is returned as `Vol:x` if
++ * there is a `Vol:`. If `XDG_DATA_DIRS` is undefined or empty, the list is
++ * `usr:local/share`, `usr:share`, `GTK:share` and `PROGDIR:share`, without those
++ * whose volume does not exist (`/usr/share/` is kept if it is found from the
++ * current folder). In clib4's Unix path mode the same folders are returned as
++ * `/Vol/x`. Because of the `:`, a list with `Vol:x` in it can't be
++ * joined to a value for `XDG_DATA_DIRS`.
++ *
+  * On Windows it follows XDG Base Directory Specification if `XDG_DATA_DIRS` is defined.
+  * If `XDG_DATA_DIRS` is undefined,
+  * the first elements in the list are the Application Data
+@@ -2790,6 +2940,8 @@ g_build_system_config_dirs (void)
+ 
+       g_free (special_conf_dirs);
+     }
++#elif defined (__amigaos__)
++  conf_dir_vector = amiga_system_dirs (conf_dirs, "/etc/xdg", "etc/xdg");
+ #else
+   if (!conf_dirs || !conf_dirs[0])
+     conf_dirs = "/etc/xdg";
+@@ -2811,6 +2963,14 @@ g_build_system_config_dirs (void)
+  * [XDG Base Directory Specification](http://www.freedesktop.org/Standards/basedir-spec).
+  * In this case the list of directories retrieved will be `XDG_CONFIG_DIRS`.
+  *
++ * On AmigaOS an entry `/Vol/x` of `XDG_CONFIG_DIRS` is returned as `Vol:x` if
++ * there is a `Vol:`. If `XDG_CONFIG_DIRS` is undefined or empty, the list is
++ * `etc:xdg`, `GTK:etc/xdg` and `PROGDIR:etc/xdg`, without those whose volume does
++ * not exist (`/etc/xdg` is kept if it is found from the current folder). In
++ * clib4's Unix path mode the same folders are returned as `/Vol/x`. Because of
++ * the `:`, a list with `Vol:x` in it can't be joined to a value for
++ * `XDG_CONFIG_DIRS`.
++ *
+  * On Windows it follows XDG Base Directory Specification if `XDG_CONFIG_DIRS` is defined.
+  * If `XDG_CONFIG_DIRS` is undefined, the directory that contains application
+  * data for all users is used instead. A typical path is
 diff -ruN gA/glib-2.80.4/glib/libcharset/localcharset.c gB/glib-2.80.4/glib/libcharset/localcharset.c
 --- glib-2.80.4/glib/libcharset/localcharset.c
 +++ glib-2.80.4/glib/libcharset/localcharset.c
@@ -1004,6 +1166,34 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  
    g_assert_cmpstr (dir, ==, xdg);
    g_free (xdg);
+@@ -873,6 +887,27 @@ test_xdg_dirs (void)
+ 
+   dirs = g_get_system_config_dirs ();
+ 
++#ifdef __amigaos__
++  /* The default depends on the assigns there are, but ends with PROGDIR:.
++   * A list keeps its entries, but "/Vol/x" can become "Vol:x". */
++  if (g_getenv ("XDG_CONFIG_DIRS") == NULL || xdg[0] == '\0')
++    {
++      gsize n = g_strv_length ((gchar **) dirs);
++
++      g_assert_cmpuint (n, >, 0);
++      if (strcmp (dirs[n - 1], "/PROGDIR/etc/xdg") != 0)
++        g_assert_cmpstr (dirs[n - 1], ==, "PROGDIR:etc/xdg");
++    }
++  else
++    {
++      gchar **entries = g_strsplit (xdg, ":", 0);
++
++      g_assert_cmpuint (g_strv_length ((gchar **) dirs), ==, g_strv_length (entries));
++      g_strfreev (entries);
++    }
++  return;
++#endif
++
+   s = g_strjoinv (":", (gchar **)dirs);
+ 
+   g_assert_cmpstr (s, ==, xdg);
 diff -ruN gA/glib-2.80.4/meson.build gB/glib-2.80.4/meson.build
 --- glib-2.80.4/meson.build
 +++ glib-2.80.4/meson.build
