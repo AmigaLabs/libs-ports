@@ -658,6 +658,51 @@ diff -ruN gA/glib-2.80.4/glib/giounix.c gB/glib-2.80.4/glib/giounix.c
 diff -ruN gA/glib-2.80.4/glib/gmain.c gB/glib-2.80.4/glib/gmain.c
 --- glib-2.80.4/glib/gmain.c
 +++ glib-2.80.4/glib/gmain.c
+@@ -253,6 +253,9 @@ struct _GChildWatchSource
+ #ifndef G_OS_WIN32
+   gboolean child_maybe_exited; /* (atomic) */
+ #endif /* G_OS_WIN32 */
++#ifdef __amigaos__
++  gint64 next_waitpid; /* monotonic time of the next waitpid() look */
++#endif
+ };
+ 
+ struct _GUnixSignalWatchSource
+@@ -5383,6 +5386,22 @@ g_child_watch_prepare (GSource *source,
+     if (child_watch_source->poll.fd >= 0)
+       return FALSE;
+ 
++#ifdef __amigaos__
++    /* clib4 raises no SIGCHLD when a child ends: look with waitpid() (in
++     * dispatch) every 50 ms. Only be ready when that time has come: a
++     * source that is always ready starves every lower-priority source in
++     * its context (GSubprocess sends its signals from an idle). */
++    {
++      gint64 now = g_source_get_time (source);
++
++      if (now < child_watch_source->next_waitpid)
++        {
++          *timeout = (gint) ((child_watch_source->next_waitpid - now + 999) / 1000);
++          return FALSE;
++        }
++      return TRUE;
++    }
++#endif
+     return g_atomic_int_get (&child_watch_source->child_maybe_exited);
+   }
+ #endif /* G_OS_WIN32 */
+@@ -5406,6 +5425,11 @@ g_child_watch_check (GSource *source)
+       return child_exited;
+     }
+ #endif /* HAVE_PIDFD */
++#ifdef __amigaos__
++  /* No SIGCHLD (see prepare): let dispatch ask waitpid(WNOHANG) when due. */
++  if (g_source_get_time (source) >= child_watch_source->next_waitpid)
++    g_atomic_int_set (&child_watch_source->child_maybe_exited, TRUE);
++#endif
+   child_exited = g_atomic_int_get (&child_watch_source->child_maybe_exited);
+ #endif /* G_OS_WIN32 */
+ 
 @@ -5598,6 +5598,9 @@
        struct sigaction action;
        action.sa_handler = g_unix_signal_handler;
@@ -668,6 +713,16 @@ diff -ruN gA/glib-2.80.4/glib/gmain.c gB/glib-2.80.4/glib/gmain.c
  #ifdef SA_RESTART
        action.sa_flags = SA_RESTART | SA_NOCLDSTOP;
  #else
+@@ -5828,6 +5855,9 @@ g_child_watch_dispatch (GSource    *source,
+         if (pid == 0)
+           {
+             /* Not exited yet. Wait longer. */
++#ifdef __amigaos__
++            child_watch_source->next_waitpid = g_get_monotonic_time () + 50000;
++#endif
+             return TRUE;
+           }
+ 
 diff -ruN gA/glib-2.80.4/glib/gpathbuf.c gB/glib-2.80.4/glib/gpathbuf.c
 --- glib-2.80.4/glib/gpathbuf.c
 +++ glib-2.80.4/glib/gpathbuf.c
@@ -704,92 +759,466 @@ diff -ruN gA/glib-2.80.4/glib/gpathbuf.c gB/glib-2.80.4/glib/gpathbuf.c
        g_clear_pointer (&rbuf->path, g_ptr_array_unref);
        rbuf->path = g_ptr_array_new_null_terminated (g_strv_length (elements), g_free, TRUE);
  
+diff -ruN gA/glib-2.80.4/glib/gpoll.c gB/glib-2.80.4/glib/gpoll.c
+--- glib-2.80.4/glib/gpoll.c
++++ glib-2.80.4/glib/gpoll.c
+@@ -89,6 +89,19 @@ extern gboolean _g_main_poll_debug;
+ 
+ #ifdef HAVE_POLL
+ 
++#ifdef __amigaos__
++#include <pthread.h>
++#include <proto/exec.h>
++
++static struct Task *main_task;
++
++static void __attribute__ ((constructor))
++remember_main_task (void)
++{
++  main_task = IExec->FindTask (NULL);
++}
++#endif
++
+ /**
+  * g_poll:
+  * @fds: file descriptors to poll
+@@ -124,6 +137,32 @@ g_poll (GPollFD *fds,
+ 	guint    nfds,
+ 	gint     timeout)
+ {
++#ifdef __amigaos__
++  /* exit() cancels and joins every thread, but a thread that waits in poll()
++   * notices that only with a new clib4 and libpthread. GLib's worker thread
++   * (for child watches, for example) waits without a timeout, so the program
++   * would never end. All threads but the main one wait at most 100 ms at a
++   * time, and look whether they are cancelled. */
++  if (IExec->FindTask (NULL) != main_task)
++    {
++      gint64 end_time = g_get_monotonic_time () + (gint64) timeout * 1000;
++
++      pthread_testcancel ();
++
++      while (timeout < 0 || timeout > 100)
++        {
++          int ret = poll ((struct pollfd *)fds, nfds, 100);
++
++          if (ret != 0)
++            return ret;
++
++          pthread_testcancel ();
++
++          if (timeout > 0)
++            timeout = MAX (0, (end_time - g_get_monotonic_time () + 999) / 1000);
++        }
++    }
++#endif
+   return poll ((struct pollfd *)fds, nfds, timeout);
+ }
+ 
 diff -ruN gA/glib-2.80.4/glib/gspawn.c gB/glib-2.80.4/glib/gspawn.c
 --- glib-2.80.4/glib/gspawn.c
 +++ glib-2.80.4/glib/gspawn.c
-@@ -327,6 +327,10 @@
-   if (standard_error)
-     *standard_error = NULL;
-   
-+#ifdef __amigaos__  /* shortcut: sync spawn needs pipes + wait; not supported on clib4 yet */
-+  g_set_error (error, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED, "g_spawn_sync is not supported on AmigaOS");
-+  return FALSE;
-+#endif
-   if (!fork_exec (FALSE,
-                   working_directory,
-                   (const gchar * const *) argv,
-@@ -816,6 +820,33 @@
-   if ((flags & INHERITS_OR_NULL_STDERR) != 0)
-     stderr_pipe_out = NULL;
- 
+@@ -69,6 +69,10 @@
+ #include "gutils.h"
+ #include "glibintl.h"
+ #include "glib-unix.h"
 +#ifdef __amigaos__
-+  /* shortcut: spawnvpe_fork only. No pipes, fds, child_setup, custom envp or wait.
-+   * Upgrade: real pipes via clib4 pipe() + spawnvpe_fork fhin/fhout/fherr. */
-+  if (stdin_pipe_out || stdout_pipe_out || stderr_pipe_out || stdin_fd >= 0 || stdout_fd >= 0 ||
-+      stderr_fd >= 0 || n_fds > 0 || child_setup != NULL || envp != NULL)
-+    {
-+      g_set_error (error, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED,
-+                   "pipes, fds, child setup and custom environment are not supported on AmigaOS");
-+      return FALSE;
-+    }
-+  {
-+    /* clib4 spawnvpe_fork: fhin/fhout/fherr are parent fd numbers, -1 means NIL:.
-+     * GLib defaults: stdin is /dev/null unless G_SPAWN_CHILD_INHERITS_STDIN; stdout/stderr inherited. */
-+    int fhin = (flags & G_SPAWN_CHILD_INHERITS_STDIN) ? 0 : -1;
-+    int fhout = (flags & G_SPAWN_STDOUT_TO_DEV_NULL) ? -1 : 1;
-+    int fherr = (flags & G_SPAWN_STDERR_TO_DEV_NULL) ? -1 : 2;
-+    int pid = spawnvpe_fork (argv[0], (const char **) argv, NULL, working_directory, fhin, fhout, fherr);
-+    if (pid < 0)
-+      {
-+        g_set_error (error, G_SPAWN_ERROR, G_SPAWN_ERROR_FORK, "spawnvpe_fork failed: %s", g_strerror (errno));
-+        return FALSE;
-+      }
-+    if (child_pid_out)
-+      *child_pid_out = pid;
-+    return TRUE;
-+  }
-+#else
-   return fork_exec (!(flags & G_SPAWN_DO_NOT_REAP_CHILD),
-                     working_directory,
-                     (const gchar * const *) argv,
-@@ -841,6 +872,7 @@
-                     target_fds,
-                     n_fds,
-                     error);
-+#endif /* __amigaos__ */
++#include "gutilsprivate.h"
++#include <proto/dos.h>
++#endif
+ 
+ #if defined(__APPLE__) && defined(HAVE_LIBPROC_H)
+ #include <libproc.h>
+@@ -246,6 +250,43 @@ read_data (GString *str,
+     }
  }
  
++#ifdef __amigaos__
++/* Older clib4 versions never report end-of-file on a pipe in poll(), so
++ * g_spawn_sync() reads each pipe to its end with blocking reads, stderr
++ * in a helper thread so neither pipe can fill up and stall the child. */
++typedef struct {
++  GString *str;
++  gint fd;
++  GError *error;
++  gboolean failed;
++} AmigaReadAll;
++
++static gboolean
++amiga_read_all (GString *str, gint fd, GError **error)
++{
++  for (;;)
++    {
++      switch (read_data (str, fd, error))
++        {
++        case READ_FAILED:
++          return FALSE;
++        case READ_EOF:
++          return TRUE;
++        default:
++          break;
++        }
++    }
++}
++
++static gpointer
++amiga_read_all_thread (gpointer data)
++{
++  AmigaReadAll *job = data;
++  job->failed = !amiga_read_all (job->str, job->fd, &job->error);
++  return NULL;
++}
++#endif /* __amigaos__ */
++
  /**
-@@ -891,6 +923,12 @@
-   g_return_val_if_fail (stdin_fd < 0 ||
-                         !(flags & G_SPAWN_CHILD_INHERITS_STDIN), FALSE);
+  * g_spawn_sync:
+  * @working_directory: (type filename) (nullable): child's current working
+@@ -364,6 +405,36 @@ g_spawn_sync (const gchar          *working_directory,
+       errstr = g_string_new (NULL);
+     }
  
-+#ifdef __amigaos__  /* shortcut: use the spawnvpe_fork path of g_spawn_async_with_pipes_and_fds */
-+  return g_spawn_async_with_pipes_and_fds (working_directory, (const gchar * const *) argv,
-+                                           (const gchar * const *) envp, flags, child_setup, user_data,
-+                                           stdin_fd, stdout_fd, stderr_fd, NULL, NULL, 0,
-+                                           child_pid, NULL, NULL, NULL, error);
-+#endif
-   return fork_exec (!(flags & G_SPAWN_DO_NOT_REAP_CHILD),
-                     working_directory,
-                     (const gchar * const *) argv,
-@@ -1885,6 +1923,7 @@
++#ifdef __amigaos__
++  {
++    AmigaReadAll errjob = { errstr, errpipe, NULL, FALSE };
++    GThread *err_thread = NULL;
++
++    if (outpipe >= 0 && errpipe >= 0)
++      {
++        err_thread = g_thread_try_new ("spawn-stderr", amiga_read_all_thread, &errjob, error);
++        if (err_thread == NULL)
++          failed = TRUE;
++      }
++    if (!failed && outpipe >= 0)
++      failed = !amiga_read_all (outstr, outpipe, error);
++    if (failed)
++      /* so that the child can't wait for it to be read */
++      g_clear_fd (&outpipe, NULL);
++    if (err_thread != NULL)
++      {
++        g_thread_join (err_thread);
++        if (errjob.failed && !failed)
++          {
++            failed = TRUE;
++            g_propagate_error (error, g_steal_pointer (&errjob.error));
++          }
++        g_clear_error (&errjob.error);
++      }
++    else if (!failed && errpipe >= 0)
++      failed = !amiga_read_all (errstr, errpipe, error);
++  }
++#else
+   /* Read data until we get EOF on both pipes. */
+   while (!failed &&
+          (outpipe >= 0 ||
+@@ -435,6 +506,8 @@ g_spawn_sync (const gchar          *working_directory,
+         }
+     }
+ 
++#endif /* __amigaos__ */
++
+   /* These should only be open still if we had an error.  */
+   g_clear_fd (&outpipe, NULL);
+   g_clear_fd (&errpipe, NULL);
+@@ -1885,6 +1958,7 @@ source_fds_collide_with_pipe (const GUnixPipe  *pipefd,
            _g_spawn_invalid_source_fd (pipefd->fds[G_UNIX_PIPE_END_WRITE], source_fds, n_fds, error));
  }
  
-+#ifndef __amigaos__  /* clib4 has no fork(); see the AmigaOS branch in g_spawn_async_with_pipes_and_fds */
++#ifndef __amigaos__
  static gboolean
  fork_exec (gboolean              intermediate_child,
             const gchar          *working_directory,
-@@ -2437,6 +2476,8 @@
+@@ -2436,6 +2510,291 @@ success:
+ 
    return FALSE;
  }
- 
-+#endif /* !__amigaos__ */
++#else /* __amigaos__ */
 +
++/* The working folder with a volume name, so that "Vol:x/." works, too. If it
++ * can't be used, it is left to spawnvpe_fork(), which then starts the program in
++ * the current folder. */
++static gchar *
++amiga_spawn_dir (const gchar *dir)
++{
++  gchar *path;
++
++  if (dir == NULL)
++    return NULL;
++
++  path = _g_amiga_full_path (dir, NULL);
++  if (_g_amiga_volume_exists (path) && g_file_test (path, G_FILE_TEST_IS_DIR))
++    return path;
++
++  g_free (path);
++  return g_strdup (dir);
++}
++
++/* The program to start, for spawnvpe_fork(), or NULL if there is none. Earlier
++ * versions of this port could only start a program without ENVP, pipes or fds, and
++ * left the search to spawnvpe_fork(), whatever $PATH and WORKING_DIRECTORY said.
++ * With PLAIN, for such a call, a program that is found that way is still the one
++ * that is started. (g_spawn_sync() without output to return is such a call, too.) */
++static gchar *
++amiga_spawn_file (const gchar         *file,
++                  const gchar * const *envp,
++                  const gchar         *working_directory,
++                  gboolean             search_path,
++                  gboolean             search_path_from_envp,
++                  gboolean             plain)
++{
++  gboolean bare = strpbrk (file, "/:") == NULL;
++  gchar *found = NULL;
++
++  if (plain && _g_amiga_can_spawn (file))
++    return g_strdup (file);
++
++  if (search_path || search_path_from_envp || !bare)
++    {
++      const gchar *path = NULL;
++
++      if (search_path_from_envp)
++        path = g_environ_getenv ((gchar **) envp, "PATH");
++      if (path == NULL && !search_path)
++        path = "/C:/PROGDIR:.";
++
++      found = _g_amiga_find_program (file, path, working_directory);
++    }
++  else if (!plain || working_directory != NULL)
++    {
++      /* no search: "./file" is the one in the working folder */
++      gchar *local = g_strconcat ("./", file, NULL);
++
++      found = _g_amiga_find_program (local, NULL, working_directory);
++      g_free (local);
++    }
++
++  /* A $PATH that is set only for the SDK, say, doesn't hide the other programs.
++   * The current folder in which spawnvpe_fork() looks is that of this program,
++   * not WORKING_DIRECTORY. */
++  if (found == NULL && bare && search_path)
++    {
++      if (_g_amiga_can_spawn (file))
++        found = g_strdup (file);
++      else
++        found = _g_amiga_find_program (file, "/C:/PROGDIR", working_directory);
++    }
++
++  /* spawnvpe_fork() then says why it can't start FILE */
++  if (found == NULL && plain)
++    found = g_strdup (file);
++
++  return found;
++}
++
++/* The variables in environ that differ from the AmigaOS variables, or NULL.
++ * A child gets the AmigaOS variables by itself, but setenv() changes only
++ * environ. If a local and a global variable have the same name, environ has
++ * both, and the first one counts. */
++static gchar **
++amiga_changed_environ (void)
++{
++  GPtrArray *changed = g_ptr_array_new ();
++  gsize i, j;
++
++  for (i = 0; environ != NULL && environ[i] != NULL; i++)
++    {
++      const gchar *value = strchr (environ[i], '=');
++      gchar *name, *current;
++      gsize len;
++
++      if (value == NULL || value == environ[i])
++        continue;
++
++      value++;
++      for (j = 0; j < i; j++)
++        if (strncmp (environ[j], environ[i], value - environ[i]) == 0)
++          break;
++      if (j < i)
++        continue;
++
++      name = g_strndup (environ[i], value - environ[i] - 1);
++      len = strlen (value);
++      current = g_malloc (len + 2);
++      if (IDOS->GetVar (name, current, len + 2, 0) != (int32) len ||
++          memcmp (current, value, len) != 0)
++        g_ptr_array_add (changed, g_strdup (environ[i]));
++      g_free (current);
++      g_free (name);
++    }
++
++  if (changed->len == 0)
++    {
++      g_ptr_array_free (changed, TRUE);
++      return NULL;
++    }
++
++  g_ptr_array_add (changed, NULL);
++  return (gchar **) g_ptr_array_free (changed, FALSE);
++}
++
++/* AmigaOS has no fork(): the child is started with clib4's spawnvpe_fork(). It
++ * loads the program, gives it the fds as its input, output and error streams, and
++ * returns a process id for waitpid(). A missing program is an error here
++ * (spawnvpe() would start a shell that prints "Unknown command"), but scripts and
++ * shell built-ins can't be started.
++ *
++ * Not supported: a child setup function and fds above 2 (an error), and an argv[0]
++ * that is not the program (ignored). ENVP is added to the AmigaOS variables that
++ * the child gets anyway, so it can't hide one of them. A working folder that does
++ * not exist is ignored. */
++static gboolean
++fork_exec (gboolean              intermediate_child,
++           const gchar          *working_directory,
++           const gchar * const  *argv,
++           const gchar * const  *envp,
++           gboolean              close_descriptors,
++           gboolean              search_path,
++           gboolean              search_path_from_envp,
++           gboolean              stdout_to_null,
++           gboolean              stderr_to_null,
++           gboolean              child_inherits_stdin,
++           gboolean              file_and_argv_zero,
++           gboolean              cloexec_pipes,
++           GSpawnChildSetupFunc  child_setup,
++           gpointer              user_data,
++           GPid                 *child_pid,
++           gint                 *stdin_pipe_out,
++           gint                 *stdout_pipe_out,
++           gint                 *stderr_pipe_out,
++           gint                  stdin_fd,
++           gint                  stdout_fd,
++           gint                  stderr_fd,
++           const gint           *source_fds,
++           const gint           *target_fds,
++           gsize                 n_fds,
++           GError              **error)
++{
++  GUnixPipe stdin_pipe = G_UNIX_PIPE_INIT;
++  GUnixPipe stdout_pipe = G_UNIX_PIPE_INIT;
++  GUnixPipe stderr_pipe = G_UNIX_PIPE_INIT;
++  const gchar *file;
++  gchar *exec_file = NULL;
++  gchar *wd = NULL;
++  gchar **changed_environ = NULL;
++  gboolean plain;
++  const gchar * const *child_argv;
++  int fhin, fhout, fherr;
++  int pid, errsv;
++
++  if (n_fds > 0)
++    {
++      g_set_error_literal (error, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED,
++                           "Passing extra file descriptors to a child is not supported on AmigaOS 4");
++      return FALSE;
++    }
++
++  /* O_CLOEXEC: a program started later with clib4's spawnvpe() would get our
++   * ends of the pipes, too, and the child would never see end-of-file */
++  if (stdin_pipe_out != NULL && !g_unix_pipe_open (&stdin_pipe, O_CLOEXEC, error))
++    goto cleanup;
++  if (stdout_pipe_out != NULL && !g_unix_pipe_open (&stdout_pipe, O_CLOEXEC, error))
++    goto cleanup;
++  if (stderr_pipe_out != NULL && !g_unix_pipe_open (&stderr_pipe, O_CLOEXEC, error))
++    goto cleanup;
++
++  if (stdin_pipe_out != NULL)
++    fhin = stdin_pipe.fds[G_UNIX_PIPE_END_READ];
++  else if (stdin_fd >= 0)
++    fhin = stdin_fd;
++  else
++    fhin = child_inherits_stdin ? 0 : -1;   /* -1 = NIL: */
++
++  if (stdout_pipe_out != NULL)
++    fhout = stdout_pipe.fds[G_UNIX_PIPE_END_WRITE];
++  else if (stdout_fd >= 0)
++    fhout = stdout_fd;
++  else
++    fhout = stdout_to_null ? -1 : 1;
++
++  if (stderr_pipe_out != NULL)
++    fherr = stderr_pipe.fds[G_UNIX_PIPE_END_WRITE];
++  else if (stderr_fd == 1)
++    /* POSIX sets stderr up after stdout, so fd 1 here is the child's own
++     * stdout (GSubprocess's STDERR_MERGE), not the parent's */
++    fherr = fhout;
++  else if (stderr_fd >= 0)
++    fherr = stderr_fd;
++  else
++    fherr = stderr_to_null ? -1 : 2;
++
++  /* The child's argv[0] is always the name of the program that is started */
++  file = argv[0];
++  child_argv = file_and_argv_zero && argv[1] != NULL ? argv + 1 : argv;
++
++  /* child_setup cannot run in the child (no fork()), and running it in the
++   * parent would change the parent's state: refuse it, as the earlier
++   * AmigaOS port did, so a caller that needs it gets an error, not a child
++   * started without it. */
++  (void) user_data;
++  if (child_setup != NULL)
++    {
++      g_set_error_literal (error, G_SPAWN_ERROR, G_SPAWN_ERROR_FAILED,
++                           "A child setup function is not supported on AmigaOS 4");
++      goto cleanup;
++    }
++
++  wd = amiga_spawn_dir (working_directory);
++  plain = envp == NULL && stdin_fd < 0 && stdout_fd < 0 && stderr_fd < 0 &&
++          stdin_pipe_out == NULL && stdout_pipe_out == NULL && stderr_pipe_out == NULL;
++  exec_file = amiga_spawn_file (file, envp, wd, search_path, search_path_from_envp, plain);
++  if (exec_file == NULL)
++    {
++      g_free (wd);
++      g_set_error (error, G_SPAWN_ERROR, G_SPAWN_ERROR_NOENT,
++                   _("Failed to execute child process “%s” (%s)"),
++                   file, g_strerror (ENOENT));
++      goto cleanup;
++    }
++  if (envp == NULL)
++    changed_environ = amiga_changed_environ ();
++
++  pid = spawnvpe_fork (exec_file, (const char **) child_argv,
++                       envp != NULL ? (char **) envp : changed_environ,
++                       wd, fhin, fhout, fherr);
++  errsv = errno;
++
++  g_clear_pointer (&exec_file, g_free);
++  g_clear_pointer (&wd, g_free);
++  g_strfreev (changed_environ);
++
++  if (pid <= 0)
++    {
++      g_set_error (error, G_SPAWN_ERROR, _g_spawn_exec_err_to_g_error (errsv),
++                   _("Failed to execute child process “%s” (%s)"),
++                   file, g_strerror (errsv));
++      goto cleanup;
++    }
++
++  /* The child has its own duplicates of the handles: close our child ends. */
++  g_unix_pipe_close (&stdin_pipe, G_UNIX_PIPE_END_READ, NULL);
++  g_unix_pipe_close (&stdout_pipe, G_UNIX_PIPE_END_WRITE, NULL);
++  g_unix_pipe_close (&stderr_pipe, G_UNIX_PIPE_END_WRITE, NULL);
++
++  if (child_pid)
++    *child_pid = pid;
++  if (stdin_pipe_out != NULL)
++    *stdin_pipe_out = g_unix_pipe_steal (&stdin_pipe, G_UNIX_PIPE_END_WRITE);
++  if (stdout_pipe_out != NULL)
++    *stdout_pipe_out = g_unix_pipe_steal (&stdout_pipe, G_UNIX_PIPE_END_READ);
++  if (stderr_pipe_out != NULL)
++    *stderr_pipe_out = g_unix_pipe_steal (&stderr_pipe, G_UNIX_PIPE_END_READ);
++
++  return TRUE;
++
++cleanup:
++  g_unix_pipe_clear (&stdin_pipe);
++  g_unix_pipe_clear (&stdout_pipe);
++  g_unix_pipe_clear (&stderr_pipe);
++  return FALSE;
++}
++#endif /* __amigaos__ */
+ 
  /* Based on execvp from GNU C Library */
  
- /* This function is called between fork() and exec() and hence must be
 diff -ruN gA/glib-2.80.4/glib/gtestutils.c gB/glib-2.80.4/glib/gtestutils.c
 --- glib-2.80.4/glib/gtestutils.c
 +++ glib-2.80.4/glib/gtestutils.c
@@ -805,18 +1234,313 @@ diff -ruN gA/glib-2.80.4/glib/gtestutils.c gB/glib-2.80.4/glib/gtestutils.c
 diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
 --- glib-2.80.4/glib/gutils.c
 +++ glib-2.80.4/glib/gutils.c
-@@ -98,6 +98,10 @@
+@@ -98,6 +98,11 @@
  #include <langinfo.h>
  #endif
  
 +#ifdef __amigaos__
++#include <dos/path.h>
 +#include <proto/dos.h>
 +#endif
 +
  /**
   * g_memmove: 
   * @dest: the destination address to copy the bytes to.
-@@ -884,6 +888,17 @@ g_build_home_dir (void)
+@@ -234,6 +239,258 @@ g_find_program_in_path (const gchar *program)
+ 
+ #endif
+ 
++#ifdef __amigaos__
++/* Whether clib4 is in Unix path mode, where "/sys" and "SYS:" are the same */
++static gboolean
++amiga_unix_paths (void)
++{
++  struct stat unix_sys, sys;
++
++  return stat ("/sys", &unix_sys) == 0 && stat ("SYS:", &sys) == 0 &&
++         unix_sys.st_dev == sys.st_dev && unix_sys.st_ino == sys.st_ino;
++}
++
++/* Whether PATH starts with the name of a volume, assign or device that exists.
++ * That is looked up in the DOS list: a file call would ask the user to insert a
++ * missing volume. */
++gboolean
++_g_amiga_volume_exists (const gchar *path)
++{
++  const uint32 flags = LDF_VOLUMES | LDF_ASSIGNS | LDF_DEVICES | LDF_READ;
++  gsize len = strcspn (path, ":/");
++  gboolean found = FALSE;
++  gchar *volume;
++
++  if (len == 0 || path[len] != ':')
++    return FALSE;
++
++  volume = g_strndup (path, len);
++
++  /* These two are not in the DOS list. A resident program has no PROGDIR:. */
++  if (g_ascii_strcasecmp (volume, "PROGDIR") == 0)
++    found = IDOS->GetProgramDir () != 0;
++  else if (g_ascii_strcasecmp (volume, "CURRDIR") == 0)
++    found = TRUE;
++  else
++    {
++      struct DosList *list = IDOS->LockDosList (flags);
++
++      found = IDOS->FindDosEntry (list, volume, flags) != NULL;
++      IDOS->UnLockDosList (flags);
++    }
++
++  g_free (volume);
++  return found;
++}
++
++/* "/Vol/x" as an AmigaDOS path, "Vol:x", or NULL if DIR is no such path or
++ * there is no volume, assign or device "Vol:". "/tmp" is T:, as in clib4. */
++static gchar *
++amiga_dir_from_unix (const gchar *dir)
++{
++  gchar *canon, *path;
++  const gchar *rest;
++  gsize len;
++
++  if (dir[0] != '/')
++    return NULL;
++
++  canon = g_canonicalize_filename (dir, NULL);
++  rest = canon + strspn (canon, "/");
++  len = strcspn (rest, "/");
++  path = g_strdup_printf ("%.*s:%s", (int) len,
++                          len == 3 && strncmp (rest, "tmp", 3) == 0 ? "T" : rest,
++                          rest[len] == '/' ? rest + len + 1 : "");
++  g_free (canon);
++
++  if (!_g_amiga_volume_exists (path))
++    g_clear_pointer (&path, g_free);
++  return path;
++}
++
++/* PATH with a volume name, if it can have one. A relative PATH counts from BASE,
++ * or from the current folder. */
++gchar *
++_g_amiga_full_path (const gchar *path, const gchar *base)
++{
++  gchar *canon, *full;
++
++  if (path[0] == ':')
++    {
++      /* the root of the current volume */
++      canon = _g_amiga_full_path (".", NULL);
++      full = g_strdup_printf ("%.*s%s", (int) strcspn (canon, ":"), canon, path);
++      g_free (canon);
++      return full;
++    }
++
++  /* "Vol:a//b" has a parent step in it: change only what has a "." or ".." */
++  if (path[0] != '/' && g_path_is_absolute (path) &&
++      strstr (path, "/.") == NULL && strstr (path, ":.") == NULL)
++    return g_strdup (path);
++
++  /* the current folder is "/Vol/x" in Unix path mode */
++  canon = g_canonicalize_filename (path, base);
++  full = amiga_dir_from_unix (canon);
++  if (full == NULL)
++    return canon;
++
++  g_free (canon);
++  return full;
++}
++
++/* PROGRAM in the folder DIR, or NULL if there is no such program */
++static gchar *
++amiga_program_in_dir (const gchar *dir, const gchar *program)
++{
++  gchar *file = g_build_filename (dir, program, NULL);
++
++  if (_g_amiga_volume_exists (file) &&
++      g_file_test (file, G_FILE_TEST_IS_EXECUTABLE) &&
++      !g_file_test (file, G_FILE_TEST_IS_DIR))
++    return file;
++
++  g_free (file);
++  return NULL;
++}
++
++/* Whether LoadSeg() can load FILE: an ELF program, or a 68k one */
++static gboolean
++amiga_is_loadable (const gchar *file)
++{
++  guchar magic[4];
++  gboolean loadable = FALSE;
++  BPTR fh = IDOS->Open (file, MODE_OLDFILE);
++
++  if (fh != 0)
++    {
++      loadable = IDOS->Read (fh, magic, 4) == 4 &&
++                 (memcmp (magic, "\177ELF", 4) == 0 || memcmp (magic, "\0\0\003\363", 4) == 0);
++      IDOS->Close (fh);
++    }
++
++  return loadable;
++}
++
++/* Whether clib4's spawnvpe_fork() can start FILE without help. It reads "/Vol/x"
++ * as "Vol:x" in both path modes, and looks for a relative name in the current
++ * folder and in the shell's command path. */
++gboolean
++_g_amiga_can_spawn (const gchar *file)
++{
++  struct CommandLineInterface *cli = IDOS->Cli ();
++  struct PathNode *node;
++  gboolean found;
++
++  /* a name with a volume is used as it is, and AmigaDOS has no "." and ".." */
++  if (strchr (file, ':') != NULL &&
++      (strstr (file, "/.") != NULL || strstr (file, ":.") != NULL))
++    return FALSE;
++
++  while (g_str_has_prefix (file, "./"))
++    file += 2;
++
++  if (file[0] == '/' || strchr (file, ':') != NULL ||
++      strstr (file, "../") != NULL || strstr (file, "/./") != NULL)
++    {
++      gchar *full = _g_amiga_full_path (file, NULL);
++
++      found = _g_amiga_volume_exists (full) && amiga_is_loadable (full);
++      g_free (full);
++      return found;
++    }
++
++  found = amiga_is_loadable (file);
++
++  for (node = cli != NULL ? BADDR (cli->cli_PathList) : NULL;
++       node != NULL && !found; node = BADDR (node->pn_Next))
++    if (node->pn_Lock != 0)
++      {
++        BPTR current_dir = IDOS->SetCurrentDir (node->pn_Lock);
++
++        found = amiga_is_loadable (file);
++        IDOS->SetCurrentDir (current_dir);
++      }
++
++  return found;
++}
++
++/* What g_find_program_for_path() does on AmigaOS if the search the Unix way
++ * finds nothing. The entries of a path list are Unix-style, as in clib4's
++ * execvp(). Without $PATH this looks where spawnvpe_fork() does, in the current
++ * folder and in the shell's command path, and then in C: and PROGDIR:. */
++gchar *
++_g_amiga_find_program (const gchar *program,
++                       const gchar *path,
++                       const gchar *working_dir)
++{
++  const gchar *separator = NULL;
++  gchar *base, *found = NULL;
++
++  base = _g_amiga_full_path (working_dir != NULL ? working_dir : ".", NULL);
++
++  if (path == NULL)
++    {
++      path = g_getenv ("PATH");
++      separator = g_getenv ("PATH_SEPARATOR");
++    }
++
++  if (strpbrk (program, "/:") != NULL)
++    {
++      gchar *file = _g_amiga_full_path (program, base);
++
++      found = amiga_program_in_dir (file, NULL);
++      g_free (file);
++    }
++  else if (path != NULL)
++    {
++      gchar **dirs;
++      gsize i;
++
++      if (separator == NULL || separator[0] == '\0')
++        separator = G_SEARCHPATH_SEPARATOR_S;
++
++      dirs = g_strsplit (path, separator, -1);
++      for (i = 0; dirs[i] != NULL && found == NULL; i++)
++        {
++          gchar *dir = _g_amiga_full_path (dirs[i][0] != '\0' ? dirs[i] : ".", base);
++
++          found = amiga_program_in_dir (dir, program);
++          g_free (dir);
++        }
++      g_strfreev (dirs);
++    }
++  else
++    {
++      struct CommandLineInterface *cli = IDOS->Cli ();
++
++      found = amiga_program_in_dir (base, program);
++
++      if (cli != NULL)
++        {
++          struct PathNode *node = BADDR (cli->cli_PathList);
++
++          for (; node != NULL && found == NULL; node = BADDR (node->pn_Next))
++            {
++              gchar dir[1024];
++
++              if (node->pn_Lock != 0 &&
++                  IDOS->DevNameFromLock (node->pn_Lock, dir, sizeof dir, DN_FULLPATH))
++                found = amiga_program_in_dir (dir, program);
++            }
++        }
++
++      if (found == NULL)
++        found = amiga_program_in_dir ("C:", program);
++      if (found == NULL && IDOS->GetProgramDir () != 0)
++        found = amiga_program_in_dir ("PROGDIR:", program);
++    }
++
++  g_free (base);
++  return found;
++}
++#endif
++
+ /**
+  * g_find_program_in_path:
+  * @program: (type filename): a program name in the GLib file name encoding
+@@ -256,6 +513,10 @@ g_find_program_in_path (const gchar *program)
+  * the program is found, the return value contains the full name
+  * including the type suffix.
+  *
++ * On AmigaOS an entry `/Vol/x` of `PATH` stands for `Vol:x`. If there is no
++ * `PATH`, it looks in the current folder, the shell's command path, `C:` and
++ * `PROGDIR:`.
++ *
+  * Returns: (type filename) (transfer full) (nullable): a newly-allocated
+  *   string with the absolute path, or %NULL
+  **/
+@@ -361,7 +622,11 @@ g_find_program_for_path (const char *program,
+           g_clear_pointer (&program_path, g_free);
+ 
+           if (g_path_is_absolute (original_program))
++#ifdef __amigaos__
++            return _g_amiga_find_program (original_program, original_path, working_dir);
++#else
+             return NULL;
++#endif
+         }
+     }
+ 
+@@ -515,7 +780,11 @@ g_find_program_for_path (const char *program,
+   g_free ((gchar *) path_copy);
+ #endif
+ 
++#ifdef __amigaos__
++  return _g_amiga_find_program (program, original_path, working_dir);
++#else
+   return NULL;
++#endif
+ }
+ 
+ /* The functions below are defined this way for compatibility reasons.
+@@ -884,6 +1153,17 @@ g_build_home_dir (void)
         */
        UserDatabaseEntry *entry = g_get_user_database_entry ();
        home_dir = g_strdup (entry->home_dir);
@@ -834,21 +1558,11 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
      }
  
    /* If we have been denied access to /etc/passwd (for example, by an
-@@ -1860,6 +1875,43 @@ g_set_user_dirs (const gchar *first_dir_type,
+@@ -1860,6 +2140,33 @@ g_set_user_dirs (const gchar *first_dir_type,
    G_UNLOCK (g_utils_global);
  }
  
 +#ifdef __amigaos__
-+/* Whether clib4 is in Unix path mode, where "/sys" and "SYS:" are the same */
-+static gboolean
-+amiga_unix_paths (void)
-+{
-+  struct stat unix_sys, sys;
-+
-+  return stat ("/sys", &unix_sys) == 0 && stat ("SYS:", &sys) == 0 &&
-+         unix_sys.st_dev == sys.st_dev && unix_sys.st_ino == sys.st_ino;
-+}
-+
 +/* Without $HOME and a DIR= in the user entry, HOME_DIR is clib4's default,
 + * "/sys". Only clib4's Unix path mode reads that as SYS:. In AmigaDOS names it
 + * is the folder "sys" in the parent of the current folder, so a program's
@@ -878,7 +1592,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  static gchar *
  g_build_user_data_dir (void)
  {
-@@ -1877,6 +1929,9 @@ g_build_user_data_dir (void)
+@@ -1877,6 +2184,9 @@ g_build_user_data_dir (void)
        gchar *home_dir = g_build_home_dir ();
        g_free (data_dir);
        data_dir = g_build_filename (home_dir, ".local", "share", NULL);
@@ -888,7 +1602,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
-@@ -1941,6 +1996,9 @@ g_build_user_config_dir (void)
+@@ -1941,6 +2251,9 @@ g_build_user_config_dir (void)
      {
        gchar *home_dir = g_build_home_dir ();
        config_dir = g_build_filename (home_dir, ".config", NULL);
@@ -898,7 +1612,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
-@@ -2004,6 +2062,9 @@ g_build_user_cache_dir (void)
+@@ -2004,6 +2317,9 @@ g_build_user_cache_dir (void)
      {
        gchar *home_dir = g_build_home_dir ();
        cache_dir = g_build_filename (home_dir, ".cache", NULL);
@@ -908,7 +1622,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
-@@ -2066,6 +2127,9 @@ g_build_user_state_dir (void)
+@@ -2066,6 +2382,9 @@ g_build_user_state_dir (void)
      {
        gchar *home_dir = g_build_home_dir ();
        state_dir = g_build_filename (home_dir, ".local/state", NULL);
@@ -918,49 +1632,11 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
        g_free (home_dir);
      }
  
-@@ -2684,6 +2748,92 @@ g_win32_get_system_data_dirs_for_module (void (*address_of_function)(void))
+@@ -2684,6 +3003,54 @@ g_win32_get_system_data_dirs_for_module (void (*address_of_function)(void))
  
  #endif
  
 +#ifdef __amigaos__
-+/* "/Vol/x" as an AmigaDOS path, "Vol:x", or NULL if DIR is no such path or
-+ * there is no volume, assign or device "Vol:". That is looked up in the DOS
-+ * list: a file call would ask the user to insert the missing volume. */
-+static gchar *
-+amiga_dir_from_unix (const gchar *dir)
-+{
-+  const uint32 flags = LDF_VOLUMES | LDF_ASSIGNS | LDF_DEVICES | LDF_READ;
-+  gboolean found = FALSE;
-+  gchar *canon, *volume, *path = NULL;
-+  const gchar *rest;
-+
-+  if (dir[0] != '/')
-+    return NULL;
-+
-+  canon = g_canonicalize_filename (dir, NULL);
-+  rest = canon + strspn (canon, "/");
-+  volume = g_strndup (rest, strcspn (rest, "/"));
-+  rest += strlen (volume);
-+
-+  if (g_ascii_strcasecmp (volume, "PROGDIR") == 0)
-+    /* not in the DOS list, and a resident program has none */
-+    found = IDOS->GetProgramDir () != 0;
-+  else if (volume[0] != '\0')
-+    {
-+      struct DosList *list = IDOS->LockDosList (flags);
-+
-+      found = IDOS->FindDosEntry (list, volume, flags) != NULL;
-+      IDOS->UnLockDosList (flags);
-+    }
-+
-+  if (found)
-+    path = g_strconcat (volume, ":", rest[0] == '/' ? rest + 1 : rest, NULL);
-+
-+  g_free (volume);
-+  g_free (canon);
-+  return path;
-+}
-+
 +/* The folders in LIST, a ':'-separated list with Unix-style entries as in
 + * clib4's $PATH. AmigaDOS reads "/Vol/x" as "Vol/x" in the parent of the
 + * current folder, so "Vol:x" is used if there is a "Vol:". In Unix path mode
@@ -1011,7 +1687,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  static gchar **
  g_build_system_data_dirs (void)
  {
-@@ -2693,7 +2843,9 @@ g_build_system_data_dirs (void)
+@@ -2693,7 +3060,9 @@ g_build_system_data_dirs (void)
    /* These checks are the same as the ones that g_win32_get_system_data_dirs_for_module()
     * does. Please keep them in sync.
     */
@@ -1022,7 +1698,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
    if (!data_dirs || !data_dirs[0])
      data_dirs = "/usr/local/share/:/usr/share/";
  
-@@ -2719,6 +2871,14 @@ g_build_system_data_dirs (void)
+@@ -2719,6 +3088,14 @@ g_build_system_data_dirs (void)
   * [XDG Base Directory Specification](http://www.freedesktop.org/Standards/basedir-spec)
   * In this case the list of directories retrieved will be `XDG_DATA_DIRS`.
   *
@@ -1037,7 +1713,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
   * On Windows it follows XDG Base Directory Specification if `XDG_DATA_DIRS` is defined.
   * If `XDG_DATA_DIRS` is undefined,
   * the first elements in the list are the Application Data
-@@ -2790,6 +2950,8 @@ g_build_system_config_dirs (void)
+@@ -2790,6 +3167,8 @@ g_build_system_config_dirs (void)
  
        g_free (special_conf_dirs);
      }
@@ -1046,7 +1722,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  #else
    if (!conf_dirs || !conf_dirs[0])
      conf_dirs = "/etc/xdg";
-@@ -2811,6 +2973,14 @@ g_build_system_config_dirs (void)
+@@ -2811,6 +3190,14 @@ g_build_system_config_dirs (void)
   * [XDG Base Directory Specification](http://www.freedesktop.org/Standards/basedir-spec).
   * In this case the list of directories retrieved will be `XDG_CONFIG_DIRS`.
   *
@@ -1061,6 +1737,23 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
   * On Windows it follows XDG Base Directory Specification if `XDG_CONFIG_DIRS` is defined.
   * If `XDG_CONFIG_DIRS` is undefined, the directory that contains application
   * data for all users is used instead. A typical path is
+diff -ruN gA/glib-2.80.4/glib/gutilsprivate.h gB/glib-2.80.4/glib/gutilsprivate.h
+--- glib-2.80.4/glib/gutilsprivate.h
++++ glib-2.80.4/glib/gutilsprivate.h
+@@ -57,6 +57,13 @@ g_nearest_pow (gsize num)
+ 
+ void _g_unset_cached_tmp_dir (void);
+ 
++#ifdef __amigaos__
++gboolean _g_amiga_volume_exists (const gchar *path);
++gchar *_g_amiga_full_path (const gchar *path, const gchar *base);
++gchar *_g_amiga_find_program (const gchar *program, const gchar *path, const gchar *working_dir);
++gboolean _g_amiga_can_spawn (const gchar *file);
++#endif
++
+ gboolean _g_localtime (time_t timet, struct tm *tm);
+ 
+ gboolean g_set_prgname_once (const gchar *prgname);
 diff -ruN gA/glib-2.80.4/glib/libcharset/localcharset.c gB/glib-2.80.4/glib/libcharset/localcharset.c
 --- glib-2.80.4/glib/libcharset/localcharset.c
 +++ glib-2.80.4/glib/libcharset/localcharset.c
@@ -1101,6 +1794,173 @@ diff -ruN gA/glib-2.80.4/glib/meson.build gB/glib-2.80.4/glib/meson.build
  if host_system == 'windows'
    if glib_build_shared
      glib_win_rc = configure_file(
+diff -ruN gA/glib-2.80.4/glib/tests/spawn-path-search.c gB/glib-2.80.4/glib/tests/spawn-path-search.c
+--- glib-2.80.4/glib/tests/spawn-path-search.c
++++ glib-2.80.4/glib/tests/spawn-path-search.c
+@@ -25,6 +25,19 @@
+ #include <sys/wait.h>
+ #endif
+ 
++/* An entry for PATH, which is a list of Unix-style paths on AmigaOS, too */
++static gchar *
++path_entry (const gchar *dir)
++{
++#ifdef __amigaos__
++  const gchar *colon = strchr (dir, ':');
++
++  if (colon != NULL)
++    return g_strdup_printf ("/%.*s/%s", (int) (colon - dir), dir, colon + 1);
++#endif
++  return g_strdup (dir);
++}
++
+ static gboolean
+ skip_win32 (void)
+ {
+@@ -41,6 +54,7 @@ test_do_not_search (void)
+ {
+   GPtrArray *argv = g_ptr_array_new_with_free_func (g_free);
+   gchar *here = g_test_build_filename (G_TEST_BUILT, ".", NULL);
++  gchar *entry;
+   gchar *subdir = g_test_build_filename (G_TEST_BUILT, "path-test-subdir", NULL);
+   gchar **envp = g_get_environ ();
+   gchar *out = NULL;
+@@ -54,7 +68,9 @@ test_do_not_search (void)
+   if (skip_win32 ())
+     return;
+ 
+-  envp = g_environ_setenv (envp, "PATH", subdir, TRUE);
++  entry = path_entry (subdir);
++  envp = g_environ_setenv (envp, "PATH", entry, TRUE);
++  g_free (entry);
+ 
+   g_ptr_array_add (argv,
+                    g_test_build_filename (G_TEST_BUILT, "spawn-path-search-helper", NULL));
+@@ -96,6 +112,7 @@ test_search_path (void)
+ {
+   GPtrArray *argv = g_ptr_array_new_with_free_func (g_free);
+   gchar *here = g_test_build_filename (G_TEST_BUILT, ".", NULL);
++  gchar *entry;
+   gchar *subdir = g_test_build_filename (G_TEST_BUILT, "path-test-subdir", NULL);
+   gchar **envp = g_get_environ ();
+   gchar *out = NULL;
+@@ -109,7 +126,9 @@ test_search_path (void)
+   if (skip_win32 ())
+     return;
+ 
+-  envp = g_environ_setenv (envp, "PATH", subdir, TRUE);
++  entry = path_entry (subdir);
++  envp = g_environ_setenv (envp, "PATH", entry, TRUE);
++  g_free (entry);
+ 
+   g_ptr_array_add (argv,
+                    g_test_build_filename (G_TEST_BUILT, "spawn-path-search-helper", NULL));
+@@ -152,6 +171,7 @@ test_search_path_from_envp (void)
+ {
+   GPtrArray *argv = g_ptr_array_new_with_free_func (g_free);
+   gchar *here = g_test_build_filename (G_TEST_BUILT, ".", NULL);
++  gchar *entry;
+   gchar *subdir = g_test_build_filename (G_TEST_BUILT, "path-test-subdir", NULL);
+   gchar **envp = g_get_environ ();
+   gchar *out = NULL;
+@@ -165,13 +185,15 @@ test_search_path_from_envp (void)
+   if (skip_win32 ())
+     return;
+ 
+-  envp = g_environ_setenv (envp, "PATH", here, TRUE);
++  entry = path_entry (here);
++  envp = g_environ_setenv (envp, "PATH", entry, TRUE);
++  g_free (entry);
+ 
+   g_ptr_array_add (argv,
+                    g_test_build_filename (G_TEST_BUILT, "spawn-path-search-helper", NULL));
+   g_ptr_array_add (argv, g_strdup ("--search-path-from-envp"));
+   g_ptr_array_add (argv, g_strdup ("--set-path-in-envp"));
+-  g_ptr_array_add (argv, g_strdup (subdir));
++  g_ptr_array_add (argv, path_entry (subdir));
+   g_ptr_array_add (argv, g_strdup ("--"));
+   g_ptr_array_add (argv, g_strdup ("spawn-test-helper"));
+   g_ptr_array_add (argv, NULL);
+@@ -210,6 +232,7 @@ test_search_path_ambiguous (void)
+ {
+   GPtrArray *argv = g_ptr_array_new_with_free_func (g_free);
+   gchar *here = g_test_build_filename (G_TEST_BUILT, ".", NULL);
++  gchar *entry;
+   gchar *subdir = g_test_build_filename (G_TEST_BUILT, "path-test-subdir", NULL);
+   gchar **envp = g_get_environ ();
+   gchar *out = NULL;
+@@ -223,14 +246,16 @@ test_search_path_ambiguous (void)
+   if (skip_win32 ())
+     return;
+ 
+-  envp = g_environ_setenv (envp, "PATH", here, TRUE);
++  entry = path_entry (here);
++  envp = g_environ_setenv (envp, "PATH", entry, TRUE);
++  g_free (entry);
+ 
+   g_ptr_array_add (argv,
+                    g_test_build_filename (G_TEST_BUILT, "spawn-path-search-helper", NULL));
+   g_ptr_array_add (argv, g_strdup ("--search-path"));
+   g_ptr_array_add (argv, g_strdup ("--search-path-from-envp"));
+   g_ptr_array_add (argv, g_strdup ("--set-path-in-envp"));
+-  g_ptr_array_add (argv, g_strdup (subdir));
++  g_ptr_array_add (argv, path_entry (subdir));
+   g_ptr_array_add (argv, g_strdup ("--"));
+   g_ptr_array_add (argv, g_strdup ("spawn-test-helper"));
+   g_ptr_array_add (argv, NULL);
+@@ -298,7 +323,7 @@ test_search_path_fallback_in_environ (void)
+                    g_test_build_filename (G_TEST_BUILT, "spawn-path-search-helper", NULL));
+   g_ptr_array_add (argv, g_strdup ("--search-path"));
+   g_ptr_array_add (argv, g_strdup ("--set-path-in-envp"));
+-  g_ptr_array_add (argv, g_strdup (subdir));
++  g_ptr_array_add (argv, path_entry (subdir));
+   g_ptr_array_add (argv, g_strdup ("--"));
+   g_ptr_array_add (argv, g_strdup ("spawn-test-helper"));
+   g_ptr_array_add (argv, NULL);
+@@ -337,6 +362,7 @@ test_search_path_fallback_in_envp (void)
+ {
+   GPtrArray *argv = g_ptr_array_new_with_free_func (g_free);
+   gchar *here = g_test_build_filename (G_TEST_BUILT, ".", NULL);
++  gchar *entry;
+   gchar *subdir = g_test_build_filename (G_TEST_BUILT, "path-test-subdir", NULL);
+   gchar **envp = g_get_environ ();
+   gchar *out = NULL;
+@@ -359,7 +385,9 @@ test_search_path_fallback_in_envp (void)
+       return;
+     }
+ 
+-  envp = g_environ_setenv (envp, "PATH", subdir, TRUE);
++  entry = path_entry (subdir);
++  envp = g_environ_setenv (envp, "PATH", entry, TRUE);
++  g_free (entry);
+ 
+   g_ptr_array_add (argv,
+                    g_test_build_filename (G_TEST_BUILT, "spawn-path-search-helper", NULL));
+@@ -406,9 +434,11 @@ test_search_path_heap_allocation (void)
+    * in gspawn.c */
+   char placeholder[4096];
+   gchar *here = g_test_build_filename (G_TEST_BUILT, ".", NULL);
++  gchar *entry;
+   gchar *subdir = g_test_build_filename (G_TEST_BUILT, "path-test-subdir", NULL);
+   gchar *long_dir = NULL;
+   gchar *long_path = NULL;
++  gchar *long_entry;
+   gchar **envp = g_get_environ ();
+   gchar *out = NULL;
+   gchar *err = NULL;
+@@ -423,7 +453,11 @@ test_search_path_heap_allocation (void)
+   placeholder[sizeof (placeholder) - 1] = '\0';
+   /* Force search_path_buffer to be heap-allocated */
+   long_dir = g_test_build_filename (G_TEST_BUILT, "path-test-subdir", placeholder, NULL);
+-  long_path = g_strjoin (G_SEARCHPATH_SEPARATOR_S, subdir, long_dir, NULL);
++  entry = path_entry (subdir);
++  long_entry = path_entry (long_dir);
++  long_path = g_strjoin (G_SEARCHPATH_SEPARATOR_S, entry, long_entry, NULL);
++  g_free (entry);
++  g_free (long_entry);
+   envp = g_environ_setenv (envp, "PATH", long_path, TRUE);
+   g_free (long_path);
+   g_free (long_dir);
 diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
 --- glib-2.80.4/glib/tests/utils.c
 +++ glib-2.80.4/glib/tests/utils.c
@@ -1112,7 +1972,113 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #endif
  #ifdef G_OS_WIN32
  #include <windows.h>
-@@ -814,6 +815,19 @@ test_hostname (void)
+@@ -513,6 +514,19 @@ find_program_for_path (const char *program,
+                        const char *path,
+                        const char *working_dir)
+ {
++#ifdef __amigaos__
++  /* The entries of a path list are Unix-style: "/T/x" for the folder "T:x" */
++  const char *colon = path != NULL ? strchr (path, ':') : NULL;
++
++  if (colon != NULL && colon != path)
++    {
++      char *entry = g_strdup_printf ("/%.*s/%s", (int) (colon - path), path, colon + 1);
++      char *found = GLIB_PRIVATE_CALL(g_find_program_for_path) (program, entry, working_dir);
++
++      g_free (entry);
++      return found;
++    }
++#endif
+   return GLIB_PRIVATE_CALL(g_find_program_for_path) (program, path, working_dir);
+ }
+ 
+@@ -552,6 +566,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder is "RAM Disk:T/x" where the test has "T:x" */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -561,6 +579,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder is "RAM Disk:T/x" where the test has "T:x" */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -570,6 +592,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder is "RAM Disk:T/x" where the test has "T:x" */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -579,6 +605,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder is "RAM Disk:T/x" where the test has "T:x" */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -594,6 +624,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder is "RAM Disk:T/x" where the test has "T:x" */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -609,6 +643,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder is "RAM Disk:T/x" where the test has "T:x" */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -623,6 +661,10 @@ test_find_program_for_path (void)
+ #ifdef __APPLE__
+   g_assert_nonnull (found_path);
+   g_assert_true (g_str_has_suffix (found_path, exe_path));
++#elif defined (__amigaos__)
++  /* the current folder is "RAM Disk:T/x" where the test has "T:x" */
++  g_assert_nonnull (found_path);
++  g_assert_true (g_str_has_suffix (found_path, strchr (exe_path, ':') + 1));
+ #else
+   g_assert_cmpstr (exe_path, ==, found_path);
+ #endif
+@@ -631,7 +673,7 @@ test_find_program_for_path (void)
+   g_assert_null (find_program_for_path (command_to_find,
+     G_SEARCHPATH_SEPARATOR_S "other-sub-path" G_SEARCHPATH_SEPARATOR_S, tmp));
+ 
+-#ifdef G_OS_UNIX
++#if defined (G_OS_UNIX) && !defined (__amigaos__) /* no sh */
+   found_path = find_program_for_path ("sh", NULL, tmp);
+   g_assert_nonnull (found_path);
+   g_clear_pointer (&found_path, g_free);
+@@ -814,6 +856,19 @@ test_hostname (void)
  }
  
  #ifdef G_OS_UNIX
@@ -1132,7 +2098,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  static void
  test_xdg_dirs (void)
  {
-@@ -822,38 +836,38 @@ test_xdg_dirs (void)
+@@ -822,38 +877,38 @@ test_xdg_dirs (void)
    const gchar * const *dirs;
    gchar *s;
  
@@ -1183,7 +2149,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  
    g_assert_cmpstr (dir, ==, xdg);
    g_free (xdg);
-@@ -873,6 +887,27 @@ test_xdg_dirs (void)
+@@ -873,6 +928,27 @@ test_xdg_dirs (void)
  
    dirs = g_get_system_config_dirs ();
  
