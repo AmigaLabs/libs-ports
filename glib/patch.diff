@@ -63,6 +63,43 @@ diff -ruN gA/glib-2.80.4/glib/gconvert.c gB/glib-2.80.4/glib/gconvert.c
  #endif
  #include <errno.h>
  #include <stdio.h>
+@@ -1736,7 +1743,13 @@ g_filename_to_uri (const gchar *filename,
+ 
+   g_return_val_if_fail (filename != NULL, NULL);
+ 
++#ifdef __amigaos__
++  /* "SYS:x" is absolute, but a file: URI has no form for a volume name yet:
++   * "file:///SYS:x" would turn back into "/SYS:x". Refuse it, as before. */
++  if (filename[0] != G_DIR_SEPARATOR)
++#else
+   if (!g_path_is_absolute (filename))
++#endif
+     {
+       g_set_error (error, G_CONVERT_ERROR, G_CONVERT_ERROR_NOT_ABSOLUTE_PATH,
+ 		   _("The pathname “%s” is not an absolute path"),
+diff -ruN gA/glib-2.80.4/glib/gdir.c gB/glib-2.80.4/glib/gdir.c
+--- glib-2.80.4/glib/gdir.c
++++ glib-2.80.4/glib/gdir.c
+@@ -122,6 +122,19 @@ g_dir_open_with_errno (const gchar *path,
+ #else
+   dirp = opendir (path);
+ 
++#ifdef __amigaos__
++  /* In AmigaDOS names (clib4's default) the current folder is "", not ".".
++   * Try "." first, so programs in clib4's Unix path mode see no change. */
++  if (dirp == NULL && (strcmp (path, ".") == 0 || strcmp (path, "./") == 0))
++    {
++      int saved_errno = errno;
++
++      dirp = opendir ("");
++      if (dirp == NULL)
++        errno = saved_errno;
++    }
++#endif
++
+   if (dirp == NULL)
+     return NULL;
+ 
 diff -ruN gA/glib-2.80.4/glib/genviron.c gB/glib-2.80.4/glib/genviron.c
 --- glib-2.80.4/glib/genviron.c
 +++ glib-2.80.4/glib/genviron.c
@@ -76,6 +113,139 @@ diff -ruN gA/glib-2.80.4/glib/genviron.c gB/glib-2.80.4/glib/genviron.c
  #else
  /* According to the Single Unix Specification, environ is not
   * in any system header, although unistd.h often declares it.
+diff -ruN gA/glib-2.80.4/glib/gfileutils.c gB/glib-2.80.4/glib/gfileutils.c
+--- glib-2.80.4/glib/gfileutils.c
++++ glib-2.80.4/glib/gfileutils.c
+@@ -1778,6 +1778,11 @@ g_get_tmp_name (const gchar      *tmpl,
+ 
+   if (G_IS_DIR_SEPARATOR (tmpdir [strlen (tmpdir) - 1]))
+     sep = "";
++#ifdef __amigaos__
++  /* "T:" + "x" is "T:x": "T:/x" would be the parent of T: */
++  else if (tmpdir[strlen (tmpdir) - 1] == ':')
++    sep = "";
++#endif
+   else
+     sep = G_DIR_SEPARATOR_S;
+ 
+@@ -1978,7 +1983,17 @@ g_build_path_va (const gchar  *separator,
+       if (end == start)
+ 	continue;
+ 
++#ifdef __amigaos__
++      /* "SYS:" + "x" is "SYS:x": in AmigaDOS names a slash after the
++       * colon would mean the parent of the volume's root. Only for a
++       * volume name, a colon before any '/' ("a/b:" + "x" is unchanged). */
++      if (!is_first && !(separator[0] == '/' && separator[1] == '\0' &&
++                         result->len > 0 && result->str[result->len - 1] == ':' &&
++                         strchr (result->str, '/') == NULL &&
++                         strchr (result->str, ':') == result->str + result->len - 1))
++#else
+       if (!is_first)
++#endif
+ 	g_string_append (result, separator);
+       
+       g_string_append_len (result, start, end - start);
+@@ -2458,6 +2473,16 @@ g_path_is_absolute (const gchar *file_name)
+     return TRUE;
+ #endif
+ 
++#ifdef __amigaos__
++  /* "Volume:" or "Assign:" before any '/' is an absolute AmigaDOS path */
++  {
++    const gchar *colon = strchr (file_name, ':');
++    const gchar *slash = strchr (file_name, '/');
++    if (colon != NULL && colon > file_name && (slash == NULL || colon < slash))
++      return TRUE;
++  }
++#endif
++
+   return FALSE;
+ }
+ 
+@@ -2521,6 +2546,16 @@ g_path_skip_root (const gchar *file_name)
+       return (gchar *)file_name;
+     }
+ 
++#ifdef __amigaos__
++  /* Skip "Volume:" */
++  {
++    const gchar *colon = strchr (file_name, ':');
++    const gchar *slash = strchr (file_name, '/');
++    if (colon != NULL && colon > file_name && (slash == NULL || colon < slash))
++      return (gchar *)colon + 1;
++  }
++#endif
++
+ #ifdef G_OS_WIN32
+   /* Skip X:\ */
+   if (g_ascii_isalpha (file_name[0]) &&
+@@ -2625,6 +2660,24 @@ g_path_get_basename (const gchar *file_name)
+   while (base >=0 && !G_IS_DIR_SEPARATOR (file_name [base]))
+     base--;
+ 
++#ifdef __amigaos__
++  /* "SYS:foo" -> "foo"; a bare volume root "SYS:" is its own basename.
++   * A colon counts only before the first '/', as a volume name, the
++   * same rule as g_path_get_dirname() and g_path_is_absolute(). */
++  {
++    const gchar *colon = strchr (file_name, ':');
++    const gchar *slash = strchr (file_name, '/');
++    if (colon != NULL && slash != NULL && slash < colon)
++      colon = NULL;
++    if (colon != NULL && (gssize) (colon - file_name) >= last_nonslash)
++      return g_strndup (file_name, last_nonslash + 1);
++    /* base is the index of the separator before the basename: the
++     * colon, unless a '/' after it was found already */
++    if (colon != NULL && base < (gssize) (colon - file_name))
++      base = colon - file_name;
++  }
++#endif
++
+ #ifdef G_OS_WIN32
+   if (base == -1 &&
+       g_ascii_isalpha (file_name[0]) &&
+@@ -2688,6 +2741,12 @@ g_path_get_dirname (const gchar *file_name)
+ 
+   if (!base)
+     {
++#ifdef __amigaos__
++      /* "SYS:foo" and "SYS:" both have the volume root "SYS:" as parent. */
++      const gchar *colon = strchr (file_name, ':');
++      if (colon != NULL)
++        return g_strndup (file_name, colon - file_name + 1);
++#endif
+ #ifdef G_OS_WIN32
+       if (g_ascii_isalpha (file_name[0]) && file_name[1] == ':')
+         {
+@@ -2824,6 +2883,15 @@ g_canonicalize_filename (const gchar *filename,
+       return g_build_filename (G_DIR_SEPARATOR_S, filename, NULL);
+     }
+ 
++#ifdef __amigaos__
++  /* "Volume:path": treat the ':' as the root separator while canonicalizing.
++   * After the colon Unix rules apply, as for "/": "SYS:a/../b" is "SYS:b",
++   * and "SYS:a//b" is "SYS:a/b" (not the AmigaDOS parent step). */
++  gchar *amiga_colon = (after_root > canon && after_root[-1] == ':') ? after_root - 1 : NULL;
++  if (amiga_colon != NULL)
++    *amiga_colon = G_DIR_SEPARATOR;
++#endif
++
+   /* Find the first dir separator and use the canonical dir separator. */
+   for (output = after_root - 1;
+        (output >= canon) && G_IS_DIR_SEPARATOR (*output);
+@@ -2902,6 +2970,11 @@ g_canonicalize_filename (const gchar *filename,
+ 
+   *output = '\0';
+ 
++#ifdef __amigaos__
++  if (amiga_colon != NULL)
++    *amiga_colon = ':';
++#endif
++
+   return canon;
+ }
+ 
 diff -ruN gA/glib-2.80.4/glib/ghostutils.c gB/glib-2.80.4/glib/ghostutils.c
 --- glib-2.80.4/glib/ghostutils.c
 +++ glib-2.80.4/glib/ghostutils.c
@@ -498,6 +668,42 @@ diff -ruN gA/glib-2.80.4/glib/gmain.c gB/glib-2.80.4/glib/gmain.c
  #ifdef SA_RESTART
        action.sa_flags = SA_RESTART | SA_NOCLDSTOP;
  #else
+diff -ruN gA/glib-2.80.4/glib/gpathbuf.c gB/glib-2.80.4/glib/gpathbuf.c
+--- glib-2.80.4/glib/gpathbuf.c
++++ glib-2.80.4/glib/gpathbuf.c
+@@ -8,6 +8,8 @@
+ 
+ #include "gpathbuf.h"
+ 
++#include <string.h>
++
+ #include "garray.h"
+ #include "gfileutils.h"
+ #include "ghash.h"
+@@ -343,6 +345,23 @@ g_path_buf_push (GPathBuf   *buf,
+       elements[0] = g_strdup ("/");
+ #endif
+ 
++#ifdef __amigaos__
++      /* "SYS:a/b": the root element is "SYS:", the rest follows it
++       * (in place of the Unix root above) */
++      if (path[0] != G_DIR_SEPARATOR)
++        {
++          const char *rest = g_path_skip_root (path);
++          char **tail = g_strsplit (rest, G_DIR_SEPARATOR_S, -1);
++          guint n = g_strv_length (tail);
++
++          g_strfreev (elements);
++          elements = g_new0 (char *, n + 2);
++          elements[0] = g_strndup (path, rest - path);
++          memcpy (elements + 1, tail, n * sizeof (char *));
++          g_free (tail);
++        }
++#endif
++
+       g_clear_pointer (&rbuf->path, g_ptr_array_unref);
+       rbuf->path = g_ptr_array_new_null_terminated (g_strv_length (elements), g_free, TRUE);
+ 
 diff -ruN gA/glib-2.80.4/glib/gspawn.c gB/glib-2.80.4/glib/gspawn.c
 --- glib-2.80.4/glib/gspawn.c
 +++ glib-2.80.4/glib/gspawn.c
