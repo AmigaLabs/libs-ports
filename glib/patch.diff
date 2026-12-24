@@ -2617,7 +2617,7 @@ diff -ruN gA/glib-2.80.4/glib/gthread-posix.c gB/glib-2.80.4/glib/gthread-posix.
 diff -ruN gA/glib-2.80.4/glib/gtimezone.c gB/glib-2.80.4/glib/gtimezone.c
 --- glib-2.80.4/glib/gtimezone.c
 +++ glib-2.80.4/glib/gtimezone.c
-@@ -28,6 +28,12 @@
+@@ -28,6 +28,14 @@
  #include <string.h>
  #include <stdlib.h>
  #include <signal.h>
@@ -2626,11 +2626,27 @@ diff -ruN gA/glib-2.80.4/glib/gtimezone.c gB/glib-2.80.4/glib/gtimezone.c
 +#include <proto/exec.h>
 +#include <proto/timezone.h>
 +#include <libraries/timezone.h>
++
++#include "gutilsprivate.h"
 +#endif
  
  #include "gmappedfile.h"
  #include "gtestutils.h"
-@@ -1754,6 +1760,137 @@ g_time_zone_new (const gchar *identifier)
+@@ -667,6 +675,13 @@ zone_info_unix (const gchar *identifier,
+       filename = g_strdup ("/etc/localtime");
+     }
+ 
++#ifdef __amigaos__
++  /* a wrong offset, such as "-44:00", is no file on a volume "-44:" that the user
++   * should insert */
++  if (strchr (filename, ':') != NULL && !_g_amiga_volume_exists (filename))
++    goto out;
++#endif
++
+   file = g_mapped_file_new (filename, FALSE, NULL);
+   if (file != NULL)
+     {
+@@ -1754,6 +1769,137 @@ g_time_zone_new (const gchar *identifier)
    return g_steal_pointer (&tz);
  }
  
@@ -2768,7 +2784,7 @@ diff -ruN gA/glib-2.80.4/glib/gtimezone.c gB/glib-2.80.4/glib/gtimezone.c
  /**
   * g_time_zone_new_identifier:
   * @identifier: (nullable): a timezone identifier
-@@ -1836,6 +1973,12 @@ g_time_zone_new_identifier (const gchar *identifier)
+@@ -1836,6 +1982,12 @@ g_time_zone_new_identifier (const gchar *identifier)
    gint rules_num;
    gchar *resolved_identifier = NULL;
  
@@ -2781,7 +2797,7 @@ diff -ruN gA/glib-2.80.4/glib/gtimezone.c gB/glib-2.80.4/glib/gtimezone.c
    if (identifier)
      {
        G_LOCK (time_zones);
-@@ -2032,6 +2175,11 @@ g_time_zone_new_local (void)
+@@ -2032,6 +2184,11 @@ g_time_zone_new_local (void)
    const gchar *tzenv = g_getenv ("TZ");
    GTimeZone *tz;
  
@@ -2793,7 +2809,7 @@ diff -ruN gA/glib-2.80.4/glib/gtimezone.c gB/glib-2.80.4/glib/gtimezone.c
    G_LOCK (tz_local);
  
    /* Is time zone changed and must be flushed? */
-@@ -2040,6 +2188,11 @@ g_time_zone_new_local (void)
+@@ -2040,6 +2197,11 @@ g_time_zone_new_local (void)
  
    if (tz_local == NULL)
      tz_local = g_time_zone_new_identifier (tzenv);
