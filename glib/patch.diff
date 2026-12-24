@@ -587,7 +587,19 @@ diff -ruN gA/glib-2.80.4/gio/gsocket.c gB/glib-2.80.4/gio/gsocket.c
  /**
   * GSocket:
   *
-@@ -1056,7 +1065,7 @@ g_socket_class_init (GSocketClass *klass)
+@@ -520,6 +529,11 @@ g_socket_details_from_fd (GSocket *socket)
+     {
+       g_assert (G_STRUCT_OFFSET (struct sockaddr, sa_family) +
+ 		(socklen_t) sizeof address.storage.ss_family <= addrlen);
++#ifdef __amigaos__
++      /* in clib4 2.5, sockaddr has its length before the family, and
++       * sockaddr_storage has not */
++      address.storage.ss_family = address.sa.sa_family;
++#endif
+       family = address.storage.ss_family;
+     }
+   else
+@@ -1056,7 +1070,7 @@ g_socket_class_init (GSocketClass *klass)
    g_object_class_install_property (gobject_class, PROP_LISTEN_BACKLOG,
  				   g_param_spec_int ("listen-backlog", NULL, NULL,
  						     0,
