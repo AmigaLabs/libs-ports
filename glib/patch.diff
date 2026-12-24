@@ -29,6 +29,31 @@ diff -ruN gA/glib-2.80.4/gio/gfile.c gB/glib-2.80.4/gio/gfile.c
    if (g_path_is_absolute (arg))
      return g_file_new_for_path (arg);
  
+diff -ruN gA/glib-2.80.4/gio/gio-querymodules.c gB/glib-2.80.4/gio/gio-querymodules.c
+--- glib-2.80.4/gio/gio-querymodules.c
++++ glib-2.80.4/gio/gio-querymodules.c
+@@ -22,6 +22,10 @@
+ 
+ #include "config.h"
+ 
++#ifdef __amigaos__
++#include <unistd.h>
++#endif
++
+ #include <gio/gio.h>
+ #include "giomodule-priv.h"
+ 
+@@ -178,6 +182,10 @@ main (gint   argc,
+     }
+ 
+   setlocale (LC_ALL, GLIB_DEFAULT_LOCALE);
++#ifdef __amigaos__
++  /* clib4 takes "." and ".." in names only in this mode, "Vol:x" in both */
++  enableUnixPaths ();
++#endif
+ 
+   /* Be defensive and ensure we're linked to GObject */
+   g_type_ensure (G_TYPE_OBJECT);
 diff -ruN gA/glib-2.80.4/gio/gio-tool-open.c gB/glib-2.80.4/gio/gio-tool-open.c
 --- glib-2.80.4/gio/gio-tool-open.c
 +++ glib-2.80.4/gio/gio-tool-open.c
@@ -68,6 +93,61 @@ diff -ruN gA/glib-2.80.4/gio/giomodule.c gB/glib-2.80.4/gio/giomodule.c
  
  	  for (i = 0; paths[i] != NULL; i++)
  	    {
+diff -ruN gA/glib-2.80.4/gio/gkeyfilesettingsbackend.c gB/glib-2.80.4/gio/gkeyfilesettingsbackend.c
+--- glib-2.80.4/gio/gkeyfilesettingsbackend.c
++++ glib-2.80.4/gio/gkeyfilesettingsbackend.c
+@@ -771,7 +771,12 @@ g_keyfile_settings_backend_constructed (GObject *object)
+                         G_CALLBACK (file_changed), kfsb);
+     }
+ 
++#ifdef __amigaos__
++  /* there is no monitor for folders: poll this one, as g_file_monitor_file() does */
++  kfsb->dir_monitor = g_file_monitor_file (kfsb->dir, G_FILE_MONITOR_NONE, NULL, &error);
++#else
+   kfsb->dir_monitor = g_file_monitor (kfsb->dir, G_FILE_MONITOR_NONE, NULL, &error);
++#endif
+   if (!kfsb->dir_monitor)
+     {
+       g_warning ("Failed to create file monitor for %s: %s", g_file_peek_path (kfsb->file), error->message);
+diff -ruN gA/glib-2.80.4/gio/glib-compile-resources.c gB/glib-2.80.4/gio/glib-compile-resources.c
+--- glib-2.80.4/gio/glib-compile-resources.c
++++ glib-2.80.4/gio/glib-compile-resources.c
+@@ -841,6 +841,10 @@ main (int argc, char **argv)
+ #endif
+ 
+   setlocale (LC_ALL, GLIB_DEFAULT_LOCALE);
++#ifdef __amigaos__
++  /* clib4 takes "." and ".." in names only in this mode, "Vol:x" in both */
++  enableUnixPaths ();
++#endif
+   textdomain (GETTEXT_PACKAGE);
+ 
+ #ifdef G_OS_WIN32
+diff -ruN gA/glib-2.80.4/gio/glib-compile-schemas.c gB/glib-2.80.4/gio/glib-compile-schemas.c
+--- glib-2.80.4/gio/glib-compile-schemas.c
++++ glib-2.80.4/gio/glib-compile-schemas.c
+@@ -22,6 +22,10 @@
+ /* Prologue {{{1 */
+ #include "config.h"
+ 
++#ifdef __amigaos__
++#include <unistd.h>
++#endif
++
+ #include <glib.h>
+ #include <gstdio.h>
+ #include <gi18n.h>
+@@ -2187,6 +2191,10 @@ main (int argc, char **argv)
+ #endif
+ 
+   setlocale (LC_ALL, GLIB_DEFAULT_LOCALE);
++#ifdef __amigaos__
++  /* clib4 takes "." and ".." in names only in this mode, "Vol:x" in both */
++  enableUnixPaths ();
++#endif
+   textdomain (GETTEXT_PACKAGE);
+ 
+ #ifdef G_OS_WIN32
 diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
 --- glib-2.80.4/gio/glocalfile.c
 +++ glib-2.80.4/gio/glocalfile.c
@@ -408,6 +488,31 @@ diff -ruN gA/glib-2.80.4/gio/glocalfileoutputstream.c gB/glib-2.80.4/gio/glocalf
    fd = g_open (filename, open_flags, mode);
  
    if (fd == -1 && errno == EEXIST)
+diff -ruN gA/glib-2.80.4/gio/gresource-tool.c gB/glib-2.80.4/gio/gresource-tool.c
+--- glib-2.80.4/gio/gresource-tool.c
++++ glib-2.80.4/gio/gresource-tool.c
+@@ -21,6 +21,10 @@
+ 
+ #include "config.h"
+ 
++#ifdef __amigaos__
++#include <unistd.h>
++#endif
++
+ #include <stdlib.h>
+ #include <stdio.h>
+ 
+@@ -613,6 +617,10 @@ main (int argc, char *argv[])
+ #endif
+ 
+   setlocale (LC_ALL, GLIB_DEFAULT_LOCALE);
++#ifdef __amigaos__
++  /* clib4 takes "." and ".." in names only in this mode, "Vol:x" in both */
++  enableUnixPaths ();
++#endif
+   textdomain (GETTEXT_PACKAGE);
+ 
+ #ifdef G_OS_WIN32
 diff -ruN gA/glib-2.80.4/gio/gresource.c gB/glib-2.80.4/gio/gresource.c
 --- glib-2.80.4/gio/gresource.c
 +++ glib-2.80.4/gio/gresource.c
@@ -1810,7 +1915,7 @@ diff -ruN gA/glib-2.80.4/glib/gspawn.c gB/glib-2.80.4/glib/gspawn.c
  static gboolean
  fork_exec (gboolean              intermediate_child,
             const gchar          *working_directory,
-@@ -2436,6 +2510,291 @@ success:
+@@ -2436,6 +2510,326 @@ success:
  
    return FALSE;
  }
@@ -1938,6 +2043,39 @@ diff -ruN gA/glib-2.80.4/glib/gspawn.c gB/glib-2.80.4/glib/gspawn.c
 +  return (gchar **) g_ptr_array_free (changed, FALSE);
 +}
 +
++/* STR in quotes, for an AmigaDOS command line */
++static gchar *
++amiga_quote (const gchar *str)
++{
++  GString *quoted = g_string_new ("\"");
++
++  for (; *str != '\0'; str++)
++    {
++      if (*str == '"' || *str == '*' || *str == '\n')
++        g_string_append_c (quoted, '*');
++      g_string_append_c (quoted, *str == '\n' ? 'N' : *str);
++    }
++
++  return g_string_free (g_string_append_c (quoted, '"'), FALSE);
++}
++
++/* ARGV for clib4, which quotes most arguments that need it. But it takes one that
++ * starts with a quote for one that is in quotes already, and leaves out some
++ * characters that split an argument or make it a pattern. */
++static gchar **
++amiga_child_argv (const gchar * const *argv)
++{
++  GPtrArray *args = g_ptr_array_new ();
++  gsize i;
++
++  for (i = 0; argv[i] != NULL; i++)
++    g_ptr_array_add (args, i > 0 && (argv[i][0] == '"' || strpbrk (argv[i], "\r\v\f[]~") != NULL)
++                           ? amiga_quote (argv[i]) : g_strdup (argv[i]));
++
++  g_ptr_array_add (args, NULL);
++  return (gchar **) g_ptr_array_free (args, FALSE);
++}
++
 +/* AmigaOS has no fork(): the child is started with clib4's spawnvpe_fork(). It
 + * loads the program, gives it the fds as its input, output and error streams, and
 + * returns a process id for waitpid(). A missing program is an error here
@@ -1983,7 +2121,7 @@ diff -ruN gA/glib-2.80.4/glib/gspawn.c gB/glib-2.80.4/glib/gspawn.c
 +  gchar *wd = NULL;
 +  gchar **changed_environ = NULL;
 +  gboolean plain;
-+  const gchar * const *child_argv;
++  gchar **child_argv;
 +  int fhin, fhout, fherr;
 +  int pid, errsv;
 +
@@ -2030,7 +2168,6 @@ diff -ruN gA/glib-2.80.4/glib/gspawn.c gB/glib-2.80.4/glib/gspawn.c
 +
 +  /* The child's argv[0] is always the name of the program that is started */
 +  file = argv[0];
-+  child_argv = file_and_argv_zero && argv[1] != NULL ? argv + 1 : argv;
 +
 +  /* child_setup cannot run in the child (no fork()), and running it in the
 +   * parent would change the parent's state: refuse it, as the earlier
@@ -2059,6 +2196,8 @@ diff -ruN gA/glib-2.80.4/glib/gspawn.c gB/glib-2.80.4/glib/gspawn.c
 +  if (envp == NULL)
 +    changed_environ = amiga_changed_environ ();
 +
++  child_argv = amiga_child_argv (file_and_argv_zero && argv[1] != NULL ? argv + 1 : argv);
++
 +  pid = spawnvpe_fork (exec_file, (const char **) child_argv,
 +                       envp != NULL ? (char **) envp : changed_environ,
 +                       wd, fhin, fhout, fherr);
@@ -2067,6 +2206,7 @@ diff -ruN gA/glib-2.80.4/glib/gspawn.c gB/glib-2.80.4/glib/gspawn.c
 +  g_clear_pointer (&exec_file, g_free);
 +  g_clear_pointer (&wd, g_free);
 +  g_strfreev (changed_environ);
++  g_strfreev (child_argv);
 +
 +  if (pid <= 0)
 +    {
@@ -3707,6 +3847,66 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
    s = g_strjoinv (":", (gchar **)dirs);
  
    g_assert_cmpstr (s, ==, xdg);
+diff -ruN gA/glib-2.80.4/gmodule/tests/meson.build gB/glib-2.80.4/gmodule/tests/meson.build
+--- glib-2.80.4/gmodule/tests/meson.build
++++ glib-2.80.4/gmodule/tests/meson.build
+@@ -32,11 +32,25 @@ endif
+ 
+ gmodule_test_modules = []
+ gmodule_test_libraries = []
+-if glib_build_shared
++gmodule_test_module_deps = [libglib_dep, libgmodule_dep]
++gmodule_test_module_options = []
++gmodule_test_link_args = []
++if host_system == 'amigaos' and glib_build_static_only
++  # Only a dynamic program exports symbols on AmigaOS. The modules use its GLib:
++  # with one of their own they would have a second copy.
++  gmodule_test_module_deps = [
++    libglib_dep.partial_dependency(compile_args : true, includes : true, sources : true),
++    libgmodule_dep.partial_dependency(compile_args : true, includes : true, sources : true),
++  ]
++  gmodule_test_module_options = ['b_lundef=false']
++  gmodule_test_link_args = ['-use-dynld']
++endif
++if glib_build_shared or host_system == 'amigaos'
+   foreach module : ['moduletestplugin_a', 'moduletestplugin_b']
+     gmodule_test_modules += shared_module(module + '_plugin',
+       'lib@0@.c'.format(module),
+-      dependencies : [libglib_dep, libgmodule_dep],
++      dependencies : gmodule_test_module_deps,
++      override_options : gmodule_test_module_options,
+       install_dir : installed_tests_execdir,
+       install_tag : 'tests',
+       install : installed_tests_enabled,
+@@ -44,7 +58,8 @@ if glib_build_shared
+     )
+     gmodule_test_libraries += shared_library(module + '_library',
+       'lib@0@.c'.format(module),
+-      dependencies : [libglib_dep, libgmodule_dep],
++      dependencies : gmodule_test_module_deps,
++      override_options : gmodule_test_module_options,
+       install_dir : installed_tests_execdir,
+       install_tag : 'tests',
+       install : installed_tests_enabled,
+@@ -59,14 +74,16 @@ gmodule_tests += {
+     'source': 'module-test.c',
+     'depends': gmodule_test_libraries,
+     'c_args': ['-DMODULE_TYPE="library"'],
+-    'can_fail': glib_build_static_only,
++    'link_args': gmodule_test_link_args,
++    'can_fail': glib_build_static_only and host_system != 'amigaos',
+   },
+   'module-test-plugin' : {
+     'export_dynamic' : true,
+     'source': 'module-test.c',
+     'depends': gmodule_test_modules,
+     'c_args': ['-DMODULE_TYPE="plugin"'],
+-    'can_fail': glib_build_static_only,
++    'link_args': gmodule_test_link_args,
++    'can_fail': glib_build_static_only and host_system != 'amigaos',
+   },
+ }
+ 
 diff -ruN gA/glib-2.80.4/meson.build gB/glib-2.80.4/meson.build
 --- glib-2.80.4/meson.build
 +++ glib-2.80.4/meson.build
