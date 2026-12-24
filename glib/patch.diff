@@ -63,7 +63,34 @@ diff -ruN gA/glib-2.80.4/glib/gconvert.c gB/glib-2.80.4/glib/gconvert.c
  #endif
  #include <errno.h>
  #include <stdio.h>
-@@ -1736,7 +1743,13 @@ g_filename_to_uri (const gchar *filename,
+@@ -1121,6 +1128,18 @@ g_get_filename_charsets (const gchar ***filename_charsets)
+ 	  cache->is_utf8 = g_get_charset (&new_charset);
+ 	  cache->filename_charsets[0] = g_strdup (new_charset);
+ 	}
++#ifdef __amigaos__
++      else
++	{
++	  /* AmigaOS file names are in the system's character set (Locale prefs),
++	   * often ISO-8859-15, whether or not setlocale() was called */
++	  const char *system_charset = amiga_locale_charset ();
++
++	  cache->filename_charsets = g_new0 (gchar *, 2);
++	  cache->is_utf8 = g_ascii_strcasecmp (system_charset, "UTF-8") == 0;
++	  cache->filename_charsets[0] = g_strdup (system_charset);
++	}
++#else
+       else 
+ 	{
+ 	  cache->filename_charsets = g_new0 (gchar *, 3);
+@@ -1129,6 +1148,7 @@ g_get_filename_charsets (const gchar ***filename_charsets)
+ 	  if (!g_get_charset (&new_charset))
+ 	    cache->filename_charsets[1] = g_strdup (new_charset);
+ 	}
++#endif
+     }
+ 
+   if (filename_charsets)
+@@ -1736,7 +1756,13 @@ g_filename_to_uri (const gchar *filename,
  
    g_return_val_if_fail (filename != NULL, NULL);
  
@@ -261,12 +288,13 @@ diff -ruN gA/glib-2.80.4/glib/ghostutils.c gB/glib-2.80.4/glib/ghostutils.c
 diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 --- glib-2.80.4/glib/giconv-amiga.c
 +++ glib-2.80.4/glib/giconv-amiga.c
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,355 @@
 +/*
 + * giconv-amiga.c - iconv() on top of the character set tables of codesets.library.
 + *
 + * Supported: UTF-8, US-ASCII and every single byte character set codesets.library knows
-+ * (ISO-8859-x, windows-125x, KOI8-R, Amiga-1251, ...). Not supported: UTF-16/32 (EINVAL).
++ * (ISO-8859-x, windows-125x, KOI8-R, Amiga-1251, ...). GNU libiconv converts all others
++ * (UTF-16/32, Shift_JIS, ...).
 + * shortcut: byte-at-a-time conversion, upgrade if conversion speed ever matters.
 + */
 +#include "giconv-amiga.h"
@@ -288,7 +316,14 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 +	unsigned char code;
 +} rev_t;
 +
++/* GNU libiconv. clib4's own <iconv.h> hides its header. */
++typedef void *gnu_iconv_t;
++extern gnu_iconv_t libiconv_open (const char *tocode, const char *fromcode);
++extern size_t libiconv (gnu_iconv_t cd, char **inbuf, size_t *inbytesleft, char **outbuf, size_t *outbytesleft);
++extern int libiconv_close (gnu_iconv_t cd);
++
 +struct amiga_cd {
++	gnu_iconv_t gnu; /* not NULL: GNU libiconv does the work, the rest is unused */
 +	int from_kind, to_kind;
 +	const struct codeset *from_cs, *to_cs;
 +	rev_t rev[256]; /* destination character set sorted by Unicode value */
@@ -351,7 +386,7 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 +	static const char *const alias[][2] = {
 +		{ "LATIN1", "ISO-8859-1" }, { "L1", "ISO-8859-1" }, { "ISO_8859-1", "ISO-8859-1" },
 +		{ "LATIN2", "ISO-8859-2" }, { "LATIN9", "ISO-8859-15" }, { "ISO_8859-15", "ISO-8859-15" },
-+		{ "ANSI_X3.4-1968", "US-ASCII" }, { "646", "US-ASCII" }, { NULL, NULL }
++		{ "ANSI_X3.4-1968", "US-ASCII" }, { "646", "US-ASCII" }, { "UTF8", "UTF-8" }, { NULL, NULL }
 +	};
 +	char *slash;
 +	int i;
@@ -416,9 +451,16 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 +	normalize (to, tn, sizeof (tn), &cd->translit, &cd->ignore);
 +	normalize (from, fn, sizeof (fn), &dummy1, &dummy2);
 +	if (!resolve (tn, &cd->to_kind, &cd->to_cs) || !resolve (fn, &cd->from_kind, &cd->from_cs)) {
-+		free (cd);
-+		errno = EINVAL;
-+		return (void *) -1;
++		/* with the plain names, and "//TRANSLIT" and the like */
++		if (strstr (to, "//") != NULL)
++			strncat (tn, strstr (to, "//"), sizeof (tn) - strlen (tn) - 1);
++		cd->gnu = libiconv_open (tn, fn);
++		if (cd->gnu == (gnu_iconv_t) -1) {
++			free (cd);
++			errno = EINVAL;
++			return (void *) -1;
++		}
++		return cd;
 +	}
 +	if (cd->to_kind == K_SINGLE) {
 +		for (i = 0; i < 256; i++) {
@@ -437,6 +479,10 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 +
 +int amiga_iconv_close (void *cdp)
 +{
++	struct amiga_cd *cd = cdp;
++
++	if (cd->gnu != NULL)
++		libiconv_close (cd->gnu);
 +	free (cdp);
 +	return 0;
 +}
@@ -544,6 +590,9 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 +	struct amiga_cd *cd = cdp;
 +	size_t irreversible = 0;
 +
++	if (cd->gnu != NULL)
++		return libiconv (cd->gnu, inbuf, inbytes, outbuf, outbytes);
++
 +	if (inbuf == NULL || *inbuf == NULL)
 +		return 0; /* reset: there is no shift state */
 +
@@ -598,14 +647,15 @@ diff -ruN gA/glib-2.80.4/glib/giconv-amiga.c gB/glib-2.80.4/glib/giconv-amiga.c
 diff -ruN gA/glib-2.80.4/glib/giconv-amiga.h gB/glib-2.80.4/glib/giconv-amiga.h
 --- glib-2.80.4/glib/giconv-amiga.h
 +++ glib-2.80.4/glib/giconv-amiga.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,16 @@
 +#ifndef GICONV_AMIGA_H
 +#define GICONV_AMIGA_H
 +
 +#include <stddef.h>
 +
 +/* iconv() replacements for AmigaOS: clib4's iconv_open() fails for every character set, so the
-+ * conversion is done here with the tables of codesets.library. UTF-8 and the single byte sets. */
++ * conversion is done with the tables of codesets.library (UTF-8 and the single byte sets), or
++ * with GNU libiconv if codesets.library does not know a character set. */
 +void *amiga_iconv_open (const char *to, const char *from);
 +size_t amiga_iconv (void *cd, char **inbuf, size_t *inbytes, char **outbuf, size_t *outbytes);
 +int amiga_iconv_close (void *cd);
@@ -1387,6 +1437,197 @@ diff -ruN gA/glib-2.80.4/glib/gtestutils.c gB/glib-2.80.4/glib/gtestutils.c
  #ifdef G_OS_UNIX
    if (WIFEXITED (test_trap_last_status)) /* normal exit */
      {
+diff -ruN gA/glib-2.80.4/glib/gtimezone.c gB/glib-2.80.4/glib/gtimezone.c
+--- glib-2.80.4/glib/gtimezone.c
++++ glib-2.80.4/glib/gtimezone.c
+@@ -28,6 +28,12 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <signal.h>
++#ifdef __amigaos__
++#include <time.h>
++#include <proto/exec.h>
++#include <proto/timezone.h>
++#include <libraries/timezone.h>
++#endif
+ 
+ #include "gmappedfile.h"
+ #include "gtestutils.h"
+@@ -1754,6 +1760,137 @@ g_time_zone_new (const gchar *identifier)
+   return g_steal_pointer (&tz);
+ }
+ 
++#ifdef __amigaos__
++/* A POSIX TZ name: 3+ letters as they are, anything else quoted <...>. */
++static void
++amiga_tz_append_name (GString *out, const char *name, int32 minutes_west)
++{
++  gsize i, n = strlen (name);
++  gboolean plain = n >= 3;
++
++  for (i = 0; i < n && plain; i++)
++    plain = g_ascii_isalpha (name[i]);
++  if (plain)
++    g_string_append (out, name);
++  else
++    g_string_append_printf (out, "<%c%02d%02d>", minutes_west > 0 ? '-' : '+',
++                            (int) (ABS (minutes_west) / 60), (int) (ABS (minutes_west) % 60));
++}
++
++/* POSIX offsets are positive west of Greenwich, like timezone.library's. */
++static void
++amiga_tz_append_offset (GString *out, int32 minutes_west)
++{
++  g_string_append_printf (out, "%s%d", minutes_west < 0 ? "-" : "",
++                          (int) (ABS (minutes_west) / 60));
++  if (ABS (minutes_west) % 60)
++    g_string_append_printf (out, ":%02d", (int) (ABS (minutes_west) % 60));
++}
++
++/* ",Mm.w.d/hh:mm:ss" for a switch given in seconds since 1978-01-01 (local
++ * wall time). The week is 5 ("last") when no later same weekday fits. */
++static void
++amiga_tz_append_rule (GString *out, uint32 secs78)
++{
++  static const int mdays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
++  time_t t = (time_t) secs78 + 252460800; /* 1970 -> 1978 */
++  struct tm tm;
++  int dim, week;
++
++  gmtime_r (&t, &tm);
++  dim = mdays[tm.tm_mon];
++  if (tm.tm_mon == 1 && ((tm.tm_year + 1900) % 4 == 0 &&
++                         ((tm.tm_year + 1900) % 100 != 0 || (tm.tm_year + 1900) % 400 == 0)))
++    dim = 29;
++  week = (tm.tm_mday - 1) / 7 + 1;
++  if (tm.tm_mday + 7 > dim)
++    week = 5;
++  g_string_append_printf (out, ",M%d.%d.%d/%02d:%02d:%02d", tm.tm_mon + 1, week,
++                          tm.tm_wday, tm.tm_hour, tm.tm_min, tm.tm_sec);
++}
++
++/* The system time zone (Prefs/Time, timezone.library) as a POSIX TZ string,
++ * such as "CET-1CEST,M3.5.0/02:00:00,M10.5.0/03:00:00". NULL if unknown. */
++static gchar *
++amiga_local_tz_string (void)
++{
++  struct Library *TimezoneBase;
++  struct TimezoneIFace *ITimezone;
++  char std_name[MAX_ZONESIZE] = "", dst_name[MAX_ZONESIZE] = "";
++  int32 off_std = 0, off_dst = 0;
++  uint32 dst_start = 0, dst_end = 0;
++  int8 flag = TFLG_UNKNOWN;
++  GString *out;
++
++  TimezoneBase = IExec->OpenLibrary ("timezone.library", 52);
++  if (TimezoneBase == NULL)
++    return NULL;
++  ITimezone = (struct TimezoneIFace *) IExec->GetInterface (TimezoneBase, "main", 1, NULL);
++  if (ITimezone == NULL)
++    {
++      IExec->CloseLibrary (TimezoneBase);
++      return NULL;
++    }
++  /* The name attributes fill caller buffers (not STRPTR pointers). */
++  ITimezone->GetTimezoneAttrs (NULL,
++                               TZA_TimezoneSTD, std_name,
++                               TZA_TimezoneDST, dst_name,
++                               TZA_UTCOffsetSTD, &off_std,
++                               TZA_UTCOffsetDST, &off_dst,
++                               TZA_DSTStart, &dst_start,
++                               TZA_DSTEnd, &dst_end,
++                               TZA_TimeFlag, &flag,
++                               TAG_DONE);
++  IExec->DropInterface ((struct Interface *) ITimezone);
++  IExec->CloseLibrary (TimezoneBase);
++
++  if (dst_start != 0 && dst_end != 0)
++    {
++      /* If AmigaOS was started in summer, the library gives both dates later by
++       * the summer time */
++      if (flag == TFLG_ISDST)
++        {
++          dst_start -= (off_std - off_dst) * 60;
++          dst_end -= (off_std - off_dst) * 60;
++        }
++
++      /* If it was started in winter, the library gives the winter's offset and
++       * name for the summer, too */
++      if (off_dst == off_std)
++        {
++          off_dst = off_std - 60;
++          dst_name[0] = '\0';
++        }
++    }
++
++  out = g_string_new (NULL);
++  amiga_tz_append_name (out, std_name, off_std);
++  amiga_tz_append_offset (out, off_std);
++  if (dst_start != 0 && dst_end != 0)
++    {
++      amiga_tz_append_name (out, dst_name, off_dst);
++      amiga_tz_append_offset (out, off_dst);
++      amiga_tz_append_rule (out, dst_start);
++      amiga_tz_append_rule (out, dst_end);
++    }
++  return g_string_free (out, FALSE);
++}
++
++/* Computed once: the zone is only read at startup on other systems too. */
++static const gchar *
++amiga_local_tz (void)
++{
++  static gchar *tz = NULL;
++
++  if (g_once_init_enter_pointer (&tz))
++    {
++      gchar *s = amiga_local_tz_string ();
++      g_once_init_leave_pointer (&tz, s != NULL ? s : g_strdup ("UTC"));
++    }
++  return tz;
++}
++#endif /* __amigaos__ */
++
+ /**
+  * g_time_zone_new_identifier:
+  * @identifier: (nullable): a timezone identifier
+@@ -1836,6 +1973,12 @@ g_time_zone_new_identifier (const gchar *identifier)
+   gint rules_num;
+   gchar *resolved_identifier = NULL;
+ 
++#ifdef __amigaos__
++  /* There is no /etc/localtime */
++  if (identifier == NULL)
++    identifier = amiga_local_tz ();
++#endif
++
+   if (identifier)
+     {
+       G_LOCK (time_zones);
+@@ -2032,6 +2175,11 @@ g_time_zone_new_local (void)
+   const gchar *tzenv = g_getenv ("TZ");
+   GTimeZone *tz;
+ 
++#ifdef __amigaos__
++  if (tzenv == NULL || tzenv[0] == '\0')
++    tzenv = amiga_local_tz ();
++#endif
++
+   G_LOCK (tz_local);
+ 
+   /* Is time zone changed and must be flushed? */
+@@ -2040,6 +2188,11 @@ g_time_zone_new_local (void)
+ 
+   if (tz_local == NULL)
+     tz_local = g_time_zone_new_identifier (tzenv);
++#ifdef __amigaos__
++  /* AmigaOS can write a TZ that has a summer time, but no rule for it */
++  if (tz_local == NULL)
++    tz_local = g_time_zone_new_identifier (amiga_local_tz ());
++#endif
+   if (tz_local == NULL)
+     tz_local = g_time_zone_new_utc ();
+ 
 diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
 --- glib-2.80.4/glib/gutils.c
 +++ glib-2.80.4/glib/gutils.c
@@ -2400,6 +2641,16 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
 diff -ruN gA/glib-2.80.4/meson.build gB/glib-2.80.4/meson.build
 --- glib-2.80.4/meson.build
 +++ glib-2.80.4/meson.build
+@@ -2166,6 +2166,9 @@ if host_system == 'windows'
+   # We have a #include "win_iconv.c" in gconvert.c on Windows, so we don't need
+   # any external library for it
+   libiconv = []
++elif host_system == 'amigaos'
++  # for the character sets codesets.library does not know, see giconv-amiga.c
++  libiconv = cc.find_library('iconv')
+ else
+   libiconv = dependency('iconv')
+ endif
 @@ -2569,10 +2569,18 @@
  subdir('glib')
  subdir('gobject')
