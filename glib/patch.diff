@@ -143,7 +143,51 @@ diff -ruN gA/glib-2.80.4/glib/genviron.c gB/glib-2.80.4/glib/genviron.c
 diff -ruN gA/glib-2.80.4/glib/gfileutils.c gB/glib-2.80.4/glib/gfileutils.c
 --- glib-2.80.4/glib/gfileutils.c
 +++ glib-2.80.4/glib/gfileutils.c
-@@ -1778,6 +1778,11 @@ g_get_tmp_name (const gchar      *tmpl,
+@@ -190,6 +190,19 @@ g_mkdir_with_parents (const gchar *pathname,
+       return -1;
+     }
+ 
++#ifdef __amigaos__
++  /* Don't create the full path first: a folder below a plain file on RAM:
++   * crashes AmigaOS, and the walk below stops at such a file */
++  if (g_file_test (pathname, G_FILE_TEST_EXISTS))
++    {
++      if (!g_file_test (pathname, G_FILE_TEST_IS_DIR))
++        {
++          errno = ENOTDIR;
++          return -1;
++        }
++      return 0;
++    }
++#else
+   /* try to create the full path first */
+   if (g_mkdir (pathname, mode) == 0)
+     return 0;
+@@ -202,6 +215,7 @@ g_mkdir_with_parents (const gchar *pathname,
+         }
+       return 0;
+     }
++#endif
+ 
+   /* walk the full path and try creating each element */
+   fn = g_strdup (pathname);
+@@ -233,6 +247,15 @@ g_mkdir_with_parents (const gchar *pathname,
+ 	          return -1;
+ 		}
+ 	    }
++#ifdef __amigaos__
++          /* something that can't be seen, like a dangling link, is no folder */
++          if (g_file_test (fn, G_FILE_TEST_EXISTS) ? !g_file_test (fn, G_FILE_TEST_IS_DIR) : !p)
++            {
++              g_free (fn);
++              errno = ENOTDIR;
++              return -1;
++            }
++#endif
+ 	}
+       else if (!g_file_test (fn, G_FILE_TEST_IS_DIR))
+ 	{
+@@ -1778,6 +1801,11 @@ g_get_tmp_name (const gchar      *tmpl,
  
    if (G_IS_DIR_SEPARATOR (tmpdir [strlen (tmpdir) - 1]))
      sep = "";
@@ -155,7 +199,7 @@ diff -ruN gA/glib-2.80.4/glib/gfileutils.c gB/glib-2.80.4/glib/gfileutils.c
    else
      sep = G_DIR_SEPARATOR_S;
  
-@@ -1978,7 +1983,17 @@ g_build_path_va (const gchar  *separator,
+@@ -1978,7 +2006,17 @@ g_build_path_va (const gchar  *separator,
        if (end == start)
  	continue;
  
@@ -173,7 +217,7 @@ diff -ruN gA/glib-2.80.4/glib/gfileutils.c gB/glib-2.80.4/glib/gfileutils.c
  	g_string_append (result, separator);
        
        g_string_append_len (result, start, end - start);
-@@ -2458,6 +2473,16 @@ g_path_is_absolute (const gchar *file_name)
+@@ -2458,6 +2496,16 @@ g_path_is_absolute (const gchar *file_name)
      return TRUE;
  #endif
  
@@ -190,7 +234,7 @@ diff -ruN gA/glib-2.80.4/glib/gfileutils.c gB/glib-2.80.4/glib/gfileutils.c
    return FALSE;
  }
  
-@@ -2521,6 +2546,16 @@ g_path_skip_root (const gchar *file_name)
+@@ -2521,6 +2569,16 @@ g_path_skip_root (const gchar *file_name)
        return (gchar *)file_name;
      }
  
@@ -207,7 +251,7 @@ diff -ruN gA/glib-2.80.4/glib/gfileutils.c gB/glib-2.80.4/glib/gfileutils.c
  #ifdef G_OS_WIN32
    /* Skip X:\ */
    if (g_ascii_isalpha (file_name[0]) &&
-@@ -2625,6 +2660,24 @@ g_path_get_basename (const gchar *file_name)
+@@ -2625,6 +2683,24 @@ g_path_get_basename (const gchar *file_name)
    while (base >=0 && !G_IS_DIR_SEPARATOR (file_name [base]))
      base--;
  
@@ -232,7 +276,7 @@ diff -ruN gA/glib-2.80.4/glib/gfileutils.c gB/glib-2.80.4/glib/gfileutils.c
  #ifdef G_OS_WIN32
    if (base == -1 &&
        g_ascii_isalpha (file_name[0]) &&
-@@ -2688,6 +2741,12 @@ g_path_get_dirname (const gchar *file_name)
+@@ -2688,6 +2764,12 @@ g_path_get_dirname (const gchar *file_name)
  
    if (!base)
      {
@@ -245,7 +289,7 @@ diff -ruN gA/glib-2.80.4/glib/gfileutils.c gB/glib-2.80.4/glib/gfileutils.c
  #ifdef G_OS_WIN32
        if (g_ascii_isalpha (file_name[0]) && file_name[1] == ':')
          {
-@@ -2824,6 +2883,15 @@ g_canonicalize_filename (const gchar *filename,
+@@ -2824,6 +2906,15 @@ g_canonicalize_filename (const gchar *filename,
        return g_build_filename (G_DIR_SEPARATOR_S, filename, NULL);
      }
  
@@ -261,7 +305,7 @@ diff -ruN gA/glib-2.80.4/glib/gfileutils.c gB/glib-2.80.4/glib/gfileutils.c
    /* Find the first dir separator and use the canonical dir separator. */
    for (output = after_root - 1;
         (output >= canon) && G_IS_DIR_SEPARATOR (*output);
-@@ -2902,6 +2970,11 @@ g_canonicalize_filename (const gchar *filename,
+@@ -2902,6 +2993,11 @@ g_canonicalize_filename (const gchar *filename,
  
    *output = '\0';
  
@@ -677,6 +721,24 @@ diff -ruN gA/glib-2.80.4/glib/giounix.c gB/glib-2.80.4/glib/giounix.c
  #include <sys/stat.h>
  #include <stdio.h>
  #include <unistd.h>
+@@ -390,6 +393,17 @@ g_io_unix_set_flags (GIOChannel *channel,
+   if (fcntl (unix_channel->fd, F_SETFL, fcntl_flags) == -1)
+     {
+       int errsv = errno;
++#ifdef __amigaos__
++      struct stat st;
++      int current = fcntl (unix_channel->fd, F_GETFL);
++
++      /* clib4 has no F_SETFL for plain files. G_IO_FLAG_NONBLOCK means
++       * nothing for them, so only a new G_IO_FLAG_APPEND is an error. */
++      if (errsv == EBADF &&
++          (!(flags & G_IO_FLAG_APPEND) || (current != -1 && (current & O_APPEND))) &&
++          fstat (unix_channel->fd, &st) == 0 && S_ISREG (st.st_mode))
++        return G_IO_STATUS_NORMAL;
++#endif
+       g_set_error_literal (err, G_IO_CHANNEL_ERROR,
+                            g_io_channel_error_from_errno (errsv),
+                            g_strerror (errsv));
 @@ -631,11 +634,27 @@
    /* Newer UNIX versions support S_ISSOCK(), fstat() will probably
     * succeed in most cases.
@@ -1285,6 +1347,137 @@ diff -ruN gA/glib-2.80.4/glib/gspawn.c gB/glib-2.80.4/glib/gspawn.c
  
  /* Based on execvp from GNU C Library */
  
+diff -ruN gA/glib-2.80.4/glib/gstdio.c gB/glib-2.80.4/glib/gstdio.c
+--- glib-2.80.4/glib/gstdio.c
++++ glib-2.80.4/glib/gstdio.c
+@@ -1191,12 +1191,80 @@ g_rename (const gchar *oldfilename,
+   g_free (wnewfilename);
+     
+   errno = save_errno;
++  return retval;
++#elif defined (__amigaos__)
++  /* rename() of older clib4 versions does not replace an existing file. Move
++   * that file away first then, and back if the rename fails. Not atomic. */
++  int retval = rename (oldfilename, newfilename);
++
++  if (retval == -1 && errno == EEXIST)
++    {
++      static int counter;  /* (atomic) */
++      GStatBuf old_st, new_st;
++      gchar *aside;
++
++      if (g_lstat (oldfilename, &old_st) != 0 || S_ISDIR (old_st.st_mode) ||
++          g_lstat (newfilename, &new_st) != 0 || S_ISDIR (new_st.st_mode))
++        {
++          errno = EEXIST;
++          return -1;
++        }
++
++      aside = g_strdup_printf ("%s.%x-%x~", newfilename, (guint) getpid (),
++                               (guint) g_atomic_int_add (&counter, 1));
++      if (rename (newfilename, aside) == 0)
++        {
++          int errsv;
++
++          retval = rename (oldfilename, newfilename);
++          errsv = errno;
++
++          /* someone has the old file open: undo it, as newer versions do */
++          if (retval == 0 && g_unlink (aside) != 0)
++            {
++              rename (newfilename, oldfilename);
++              retval = -1;
++              errsv = EBUSY;
++            }
++
++          if (retval != 0)
++            {
++              rename (aside, newfilename);
++              errno = errsv;
++            }
++        }
++      g_free (aside);
++    }
++
+   return retval;
+ #else
+   return rename (oldfilename, newfilename);
+ #endif
+ }
+ 
++#ifdef __amigaos__
++/* Whether PATH would be below a plain file. Creating a folder there crashes
++ * AmigaOS if it is on RAM:. */
++static gboolean
++amiga_parent_is_file (const char *path)
++{
++  gsize len = strlen (path);
++  gchar *name, *dir;
++  GStatBuf st;
++  gboolean is_file;
++
++  while (len > 1 && path[len - 1] == '/')
++    len--;
++  name = g_strndup (path, len);
++  dir = g_path_get_dirname (name);
++  is_file = g_stat (dir, &st) == 0 && !S_ISDIR (st.st_mode);
++
++  g_free (dir);
++  g_free (name);
++  return is_file;
++}
++#endif
++
+ /**
+  * g_mkdir: 
+  * @filename: (type filename): a pathname in the GLib file name encoding
+@@ -1237,6 +1305,13 @@ g_mkdir (const gchar *filename,
+   errno = save_errno;
+   return retval;
+ #else
++#ifdef __amigaos__
++  if (amiga_parent_is_file (filename))
++    {
++      errno = ENOTDIR;
++      return -1;
++    }
++#endif
+   return mkdir (filename, mode);
+ #endif
+ }
+diff -ruN gA/glib-2.80.4/glib/gstdio.h gB/glib-2.80.4/glib/gstdio.h
+--- glib-2.80.4/glib/gstdio.h
++++ glib-2.80.4/glib/gstdio.h
+@@ -72,8 +72,10 @@ typedef struct stat GStatBuf;
+ #define g_chmod   chmod
+ #define g_open    open
+ #define g_creat   creat
++#ifndef __amigaos__  /* functions, see below */
+ #define g_rename  rename
+ #define g_mkdir   mkdir
++#endif
+ #define g_stat    stat
+ #define g_lstat   lstat
+ #define g_remove  remove
+@@ -96,6 +98,18 @@ int g_unlink (const gchar *filename);
+ GLIB_AVAILABLE_IN_ALL
+ int g_rmdir  (const gchar *filename);
+ 
++#ifdef __amigaos__
++/* replaces an existing file, with older clib4 versions, too */
++GLIB_AVAILABLE_IN_ALL
++int g_rename (const gchar *oldfilename,
++              const gchar *newfilename);
++
++/* refuses a folder below a plain file, which can crash AmigaOS */
++GLIB_AVAILABLE_IN_ALL
++int g_mkdir  (const gchar *filename,
++              int          mode);
++#endif
++
+ #else /* ! G_OS_UNIX */
+ 
+ /* Wrappers for C library functions that take pathname arguments. On
 diff -ruN gA/glib-2.80.4/glib/gtestutils.c gB/glib-2.80.4/glib/gtestutils.c
 --- glib-2.80.4/glib/gtestutils.c
 +++ glib-2.80.4/glib/gtestutils.c
@@ -1437,6 +1630,83 @@ diff -ruN gA/glib-2.80.4/glib/gtestutils.c gB/glib-2.80.4/glib/gtestutils.c
  #ifdef G_OS_UNIX
    if (WIFEXITED (test_trap_last_status)) /* normal exit */
      {
+diff -ruN gA/glib-2.80.4/glib/gthread-posix.c gB/glib-2.80.4/glib/gthread-posix.c
+--- glib-2.80.4/glib/gthread-posix.c
++++ glib-2.80.4/glib/gthread-posix.c
+@@ -765,6 +765,14 @@ g_cond_clear (GCond *cond)
+   g_cond_impl_free (cond->p);
+ }
+ 
++#ifdef __amigaos__
++static void
++amiga_cancel_unlock (void *mutex)
++{
++  pthread_mutex_unlock ((pthread_mutex_t *) mutex);
++}
++#endif
++
+ /**
+  * g_cond_wait:
+  * @cond: a #GCond
+@@ -791,8 +799,19 @@ g_cond_wait (GCond  *cond,
+ {
+   gint status;
+ 
++#ifdef __amigaos__
++  /* clib4's exit cancels and joins every thread. A thread cancelled in
++   * pthread_cond_wait() gets the mutex back (POSIX), so release it on the
++   * way out: otherwise the next thread waiting on it can never finish. */
++  pthread_cleanup_push (amiga_cancel_unlock, g_mutex_get_impl (mutex));
++  status = pthread_cond_wait (g_cond_get_impl (cond), g_mutex_get_impl (mutex));
++  pthread_cleanup_pop (0);
++  if G_UNLIKELY (status != 0)
++    g_thread_abort (status, "pthread_cond_wait");
++#else
+   if G_UNLIKELY ((status = pthread_cond_wait (g_cond_get_impl (cond), g_mutex_get_impl (mutex))) != 0)
+     g_thread_abort (status, "pthread_cond_wait");
++#endif
+ }
+ 
+ /**
+@@ -915,8 +934,16 @@ g_cond_wait_until (GCond  *cond,
+     ts.tv_sec = relative / 1000000;
+     ts.tv_nsec = (relative % 1000000) * 1000;
+ 
++#ifdef __amigaos__
++    pthread_cleanup_push (amiga_cancel_unlock, g_mutex_get_impl (mutex));
++    status = pthread_cond_timedwait_relative_np (g_cond_get_impl (cond), g_mutex_get_impl (mutex), &ts);
++    pthread_cleanup_pop (0);
++    if (status == 0)
++      return TRUE;
++#else
+     if ((status = pthread_cond_timedwait_relative_np (g_cond_get_impl (cond), g_mutex_get_impl (mutex), &ts)) == 0)
+       return TRUE;
++#endif
+   }
+ #elif defined (HAVE_PTHREAD_CONDATTR_SETCLOCK) && defined (CLOCK_MONOTONIC)
+   /* This is the exact check we used during init to set the clock to
+@@ -1326,7 +1353,21 @@ g_system_thread_new (GThreadFunc proxy,
+ void
+ g_thread_yield (void)
+ {
++#ifdef __amigaos__
++  /* A thread that calls sched_yield() in a loop keeps timer.device from
++   * replying to the other tasks (AmigaLabs/clib4#649): their timeouts stop. A
++   * sleep of 0 microseconds lets the replies through, but takes about 70 us,
++   * against 5 us, so only every 64th call sleeps. The counter is shared by all
++   * threads. A lost update only moves a sleep. */
++  static unsigned int yields;
++
++  if ((++yields & 63) == 0)
++    usleep (0);
++  else
++    sched_yield ();
++#else
+   sched_yield ();
++#endif
+ }
+ 
+ void
 diff -ruN gA/glib-2.80.4/glib/gtimezone.c gB/glib-2.80.4/glib/gtimezone.c
 --- glib-2.80.4/glib/gtimezone.c
 +++ glib-2.80.4/glib/gtimezone.c
@@ -1541,7 +1811,7 @@ diff -ruN gA/glib-2.80.4/glib/gtimezone.c gB/glib-2.80.4/glib/gtimezone.c
 +  IExec->DropInterface ((struct Interface *) ITimezone);
 +  IExec->CloseLibrary (TimezoneBase);
 +
-+  if (dst_start != 0 && dst_end != 0)
++  if (dst_start != 0 && dst_end != 0 && dst_start != dst_end)
 +    {
 +      /* If AmigaOS was started in summer, the library gives both dates later by
 +       * the summer time */
@@ -1563,7 +1833,7 @@ diff -ruN gA/glib-2.80.4/glib/gtimezone.c gB/glib-2.80.4/glib/gtimezone.c
 +  out = g_string_new (NULL);
 +  amiga_tz_append_name (out, std_name, off_std);
 +  amiga_tz_append_offset (out, off_std);
-+  if (dst_start != 0 && dst_end != 0)
++  if (dst_start != 0 && dst_end != 0 && dst_start != dst_end)
 +    {
 +      amiga_tz_append_name (out, dst_name, off_dst);
 +      amiga_tz_append_offset (out, off_dst);
