@@ -723,6 +723,22 @@ diff -ruN gA/glib-2.80.4/glib/gmain.c gB/glib-2.80.4/glib/gmain.c
              return TRUE;
            }
  
+diff -ruN gA/glib-2.80.4/glib/gmessages.c gB/glib-2.80.4/glib/gmessages.c
+--- glib-2.80.4/glib/gmessages.c
++++ glib-2.80.4/glib/gmessages.c
+@@ -426,6 +426,12 @@ _g_log_abort (gboolean breakpoint)
+     G_BREAKPOINT ();
+   else
+     g_abort ();
++
++#ifdef __amigaos__
++  /* clib4 ignores SIGTRAP, but the callers rely on the end of the program:
++   * after g_error() there is an endless loop */
++  g_abort ();
++#endif
+ }
+ 
+ #ifdef G_OS_WIN32
 diff -ruN gA/glib-2.80.4/glib/gpathbuf.c gB/glib-2.80.4/glib/gpathbuf.c
 --- glib-2.80.4/glib/gpathbuf.c
 +++ glib-2.80.4/glib/gpathbuf.c
@@ -1222,6 +1238,112 @@ diff -ruN gA/glib-2.80.4/glib/gspawn.c gB/glib-2.80.4/glib/gspawn.c
 diff -ruN gA/glib-2.80.4/glib/gtestutils.c gB/glib-2.80.4/glib/gtestutils.c
 --- glib-2.80.4/glib/gtestutils.c
 +++ glib-2.80.4/glib/gtestutils.c
+@@ -713,6 +713,10 @@ static gboolean    test_prefix_skipped = FALSE;
+ static gboolean    test_prefix_extended_skipped = FALSE;
+ static GTestSuite *test_suite_root = NULL;
+ static int         test_trap_last_status = 0;  /* unmodified platform-specific status */
++#ifdef __amigaos__
++/* A wait status can't tell a signal from an exit code in clib4 */
++static gboolean    test_trap_last_timed_out = FALSE;
++#endif
+ static GPid        test_trap_last_pid = 0;
+ static char       *test_trap_last_subprocess = NULL;
+ static char       *test_trap_last_stdout = NULL;
+@@ -3542,6 +3546,9 @@ g_strcmp0 (const char     *str1,
+ static void
+ test_trap_clear (void)
+ {
++#ifdef __amigaos__
++  test_trap_last_timed_out = FALSE;
++#endif
+   test_trap_last_status = 0;
+   test_trap_last_pid = 0;
+   g_clear_pointer (&test_trap_last_subprocess, g_free);
+@@ -3578,6 +3585,8 @@ typedef struct {
+   GString *stderr_str;
+ } WaitForChildData;
+ 
++static gboolean child_read (GIOChannel *io, GIOCondition cond, gpointer user_data);
++
+ static void
+ check_complete (WaitForChildData *data)
+ {
+@@ -3595,9 +3604,42 @@ child_exited (GPid     pid,
+   g_assert (status != -1);
+   data->child_status = status;
+ 
++#ifdef __amigaos__
++  /* Older clib4 versions never report end-of-file on a pipe in poll(). The
++   * child is gone, so read the rest of its output here, with blocking reads. */
++  while (data->stdout_io != NULL)
++    child_read (data->stdout_io, G_IO_IN, data);
++  while (data->stderr_io != NULL)
++    child_read (data->stderr_io, G_IO_IN, data);
++#endif
++
+   check_complete (data);
+ }
+ 
++#ifdef __amigaos__
++/* The child has not ended a while after the signal. A signal is a Ctrl-C in
++ * clib4, which a program in an endless loop never notices. Leave it behind, and
++ * go on with the other tests. AmigaOS then keeps this process from ending, until
++ * that child has ended. */
++static gboolean
++child_abandon (gpointer user_data)
++{
++  WaitForChildData *data = user_data;
++
++  if (data->child_status != -1)
++    return FALSE;
++
++  g_test_message ("child process does not end, it is left running");
++  test_trap_last_timed_out = TRUE;
++  data->child_status = G_TEST_STATUS_TIMED_OUT;
++  g_clear_pointer (&data->stdout_io, g_io_channel_unref);
++  g_clear_pointer (&data->stderr_io, g_io_channel_unref);
++  check_complete (data);
++
++  return FALSE;
++}
++#endif
++
+ static gboolean
+ child_timeout (gpointer user_data)
+ {
+@@ -3605,6 +3647,18 @@ child_timeout (gpointer user_data)
+ 
+ #ifdef G_OS_WIN32
+   TerminateProcess (data->pid, G_TEST_STATUS_TIMED_OUT);
++#elif defined (__amigaos__)
++  if (data->child_status == -1)
++    {
++      GSource *source = g_timeout_source_new_seconds (5);
++
++      g_source_set_callback (source, child_abandon, data, NULL);
++      g_source_attach (source, g_source_get_context (g_main_current_source ()));
++      g_source_unref (source);
++
++      /* SIGALRM does not end a program in clib4, nor does SIGKILL in 2.5 */
++      test_trap_last_timed_out = kill (data->pid, SIGTERM) == 0;
++    }
+ #else
+   kill (data->pid, SIGALRM);
+ #endif
+@@ -3621,6 +3675,13 @@ child_read (GIOChannel *io, GIOCondition cond, gpointer user_data)
+   gchar buf[4096];
+   FILE *echo_file = NULL;
+ 
++#ifdef __amigaos__
++  /* child_exited() has read this pipe to its end already. Another read would
++   * wait for a new writer. */
++  if (io != data->stdout_io && io != data->stderr_io)
++    return FALSE;
++#endif
++
+   status = g_io_channel_read_chars (io, buf, sizeof (buf), &nread, NULL);
+   if (status == G_IO_STATUS_ERROR || status == G_IO_STATUS_EOF)
+     {
 @@ -3797,7 +3797,7 @@
  g_test_trap_fork (guint64        usec_timeout,
                    GTestTrapFlags test_trap_flags)
@@ -1231,6 +1353,40 @@ diff -ruN gA/glib-2.80.4/glib/gtestutils.c gB/glib-2.80.4/glib/gtestutils.c
    int stdout_pipe[2] = { -1, -1 };
    int stderr_pipe[2] = { -1, -1 };
    int errsv;
+@@ -4095,6 +4156,10 @@ g_test_subprocess (void)
+ gboolean
+ g_test_trap_has_passed (void)
+ {
++#ifdef __amigaos__
++  if (test_trap_last_timed_out)
++    return FALSE;
++#endif
+ #ifdef G_OS_UNIX
+   return (WIFEXITED (test_trap_last_status) &&
+       WEXITSTATUS (test_trap_last_status) == 0);
+@@ -4115,7 +4180,9 @@ g_test_trap_has_passed (void)
+ gboolean
+ g_test_trap_reached_timeout (void)
+ {
+-#ifdef G_OS_UNIX
++#ifdef __amigaos__
++  return test_trap_last_timed_out;
++#elif defined (G_OS_UNIX)
+   return (WIFSIGNALED (test_trap_last_status) &&
+       WTERMSIG (test_trap_last_status) == SIGALRM);
+ #else
+@@ -4128,6 +4195,11 @@ log_child_output (const gchar *process_id)
+ {
+   gchar *escaped;
+ 
++#ifdef __amigaos__
++  if (test_trap_last_timed_out)
++    g_test_message ("child process (%s) timed out", process_id);
++  else
++#endif
+ #ifdef G_OS_UNIX
+   if (WIFEXITED (test_trap_last_status)) /* normal exit */
+     {
 diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
 --- glib-2.80.4/glib/gutils.c
 +++ glib-2.80.4/glib/gutils.c
@@ -1961,6 +2117,55 @@ diff -ruN gA/glib-2.80.4/glib/tests/spawn-path-search.c gB/glib-2.80.4/glib/test
    envp = g_environ_setenv (envp, "PATH", long_path, TRUE);
    g_free (long_path);
    g_free (long_dir);
+diff -ruN gA/glib-2.80.4/glib/tests/spawn-test.c gB/glib-2.80.4/glib/tests/spawn-test.c
+--- glib-2.80.4/glib/tests/spawn-test.c
++++ glib-2.80.4/glib/tests/spawn-test.c
+@@ -235,6 +235,11 @@ test_spawn_basics (void)
+   g_clear_error (&err);
+ 
+   err = NULL;
++#ifdef __amigaos__
++  g_test_skip ("There is no /bin/sh on AmigaOS");
++  return;
++#endif
++
+ #ifdef G_OS_UNIX
+   result = g_spawn_command_line_sync ("/bin/sh -c 'echo hello'",
+                                       &output, NULL, NULL, &err);
+@@ -424,6 +429,12 @@ test_spawn_stdio_overwrite (void)
+   char **envp = g_get_environ ();
+   enum OpenState { OPENED = 0, CLOSED = 1, DONE = 2 } stdin_state, stdout_state, stderr_state, output_return_state, error_return_state;
+ 
++#ifdef __amigaos__
++  g_test_skip ("There is no /bin/sh on AmigaOS");
++  g_strfreev (envp);
++  return;
++#endif
++
+   g_test_bug ("https://gitlab.gnome.org/GNOME/glib/-/issues/16");
+ 
+   old_stdin_fd = dup (STDIN_FILENO);
+diff -ruN gA/glib-2.80.4/glib/tests/testing.c gB/glib-2.80.4/glib/tests/testing.c
+--- glib-2.80.4/glib/tests/testing.c
++++ glib-2.80.4/glib/tests/testing.c
+@@ -295,7 +295,7 @@ test_timer (void)
+   g_test_maximized_result (5, "bogus-quantity: %ddummies", 5); /* simple API test */
+ }
+ 
+-#ifdef G_OS_UNIX
++#if defined (G_OS_UNIX) && !defined (__amigaos__)  /* no fork() */
+ G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+ 
+ /* fork out for a failing test */
+@@ -2905,7 +2905,7 @@ main (int   argc,
+   if (g_test_perf())
+     g_test_add_func ("/misc/timer", test_timer);
+ 
+-#ifdef G_OS_UNIX
++#if defined (G_OS_UNIX) && !defined (__amigaos__)  /* no fork() */
+   g_test_add_func ("/forking/fail assertion", test_fork_fail);
+   g_test_add_func ("/forking/patterns", test_fork_patterns);
+   if (g_test_slow())
 diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
 --- glib-2.80.4/glib/tests/utils.c
 +++ glib-2.80.4/glib/tests/utils.c
@@ -1972,7 +2177,22 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #endif
  #ifdef G_OS_WIN32
  #include <windows.h>
-@@ -513,6 +514,19 @@ find_program_for_path (const char *program,
+@@ -456,7 +457,13 @@ test_find_program (void)
+ {
+   gchar *res;
+ 
+-#ifdef G_OS_UNIX
++#ifdef __amigaos__
++  /* there is no sh, but C:List is always there */
++  res = g_find_program_in_path ("List");
++  g_assert_nonnull (res);
++  g_assert_true (g_path_is_absolute (res));
++  g_free (res);
++#elif defined (G_OS_UNIX)
+   gchar *relative_path;
+   gchar *absolute_path;
+   gchar *cwd;
+@@ -513,6 +520,19 @@ find_program_for_path (const char *program,
                         const char *path,
                         const char *working_dir)
  {
@@ -1992,7 +2212,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
    return GLIB_PRIVATE_CALL(g_find_program_for_path) (program, path, working_dir);
  }
  
-@@ -552,6 +566,10 @@ test_find_program_for_path (void)
+@@ -552,6 +572,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -2003,7 +2223,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -561,6 +579,10 @@ test_find_program_for_path (void)
+@@ -561,6 +585,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -2014,7 +2234,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -570,6 +592,10 @@ test_find_program_for_path (void)
+@@ -570,6 +598,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -2025,7 +2245,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -579,6 +605,10 @@ test_find_program_for_path (void)
+@@ -579,6 +611,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -2036,7 +2256,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -594,6 +624,10 @@ test_find_program_for_path (void)
+@@ -594,6 +630,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -2047,7 +2267,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -609,6 +643,10 @@ test_find_program_for_path (void)
+@@ -609,6 +649,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -2058,7 +2278,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -623,6 +661,10 @@ test_find_program_for_path (void)
+@@ -623,6 +667,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -2069,7 +2289,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -631,7 +673,7 @@ test_find_program_for_path (void)
+@@ -631,7 +679,7 @@ test_find_program_for_path (void)
    g_assert_null (find_program_for_path (command_to_find,
      G_SEARCHPATH_SEPARATOR_S "other-sub-path" G_SEARCHPATH_SEPARATOR_S, tmp));
  
@@ -2078,7 +2298,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
    found_path = find_program_for_path ("sh", NULL, tmp);
    g_assert_nonnull (found_path);
    g_clear_pointer (&found_path, g_free);
-@@ -814,6 +856,19 @@ test_hostname (void)
+@@ -814,6 +862,19 @@ test_hostname (void)
  }
  
  #ifdef G_OS_UNIX
@@ -2098,7 +2318,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  static void
  test_xdg_dirs (void)
  {
-@@ -822,38 +877,38 @@ test_xdg_dirs (void)
+@@ -822,38 +883,38 @@ test_xdg_dirs (void)
    const gchar * const *dirs;
    gchar *s;
  
@@ -2149,7 +2369,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  
    g_assert_cmpstr (dir, ==, xdg);
    g_free (xdg);
-@@ -873,6 +928,27 @@ test_xdg_dirs (void)
+@@ -873,6 +934,27 @@ test_xdg_dirs (void)
  
    dirs = g_get_system_config_dirs ();
  
