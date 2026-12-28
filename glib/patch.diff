@@ -236,36 +236,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
         path[prefix_len] == 0 ||
         path[prefix_len] == '/'))
      return TRUE;
-@@ -1848,6 +1880,19 @@ ignore_trash_path (const gchar *topdir)
-   return retval;
- }
- 
-+static const char *
-+get_trash_home_dir (void)
-+{
-+  const char *homedir = g_get_home_dir ();
-+
-+#ifdef __amigaos__
-+  /* The default home folder is SYS:, but only Unix path mode finds "/sys" */
-+  if (g_getenv ("HOME") == NULL && strcmp (homedir, "/sys") == 0)
-+    return "SYS:";
-+#endif
-+  return homedir;
-+}
-+
- gboolean
- _g_local_file_has_trash_dir (const char *dirname, dev_t dir_dev)
- {
-@@ -1864,7 +1909,7 @@ _g_local_file_has_trash_dir (const char *dirname, dev_t dir_dev)
-     {
-       GStatBuf home_stat;
- 
--      if (g_stat (g_get_home_dir (), &home_stat) == 0)
-+      if (g_stat (get_trash_home_dir (), &home_stat) == 0)
-         {
-           home_dev = home_stat.st_dev;
-           home_dev_valid = TRUE;
-@@ -1998,6 +2043,14 @@ g_local_file_trash (GFile         *file,
+@@ -1998,6 +2030,14 @@ g_local_file_trash (GFile         *file,
    GVfs *vfs;
    int errsv;
  
@@ -280,16 +251,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
    if (glib_should_use_portal ())
      return g_trash_portal_trash_file (file, error);
  
-@@ -2011,7 +2064,7 @@ g_local_file_trash (GFile         *file,
-       return FALSE;
-     }
-     
--  homedir = g_get_home_dir ();
-+  homedir = get_trash_home_dir ();
-   if (g_stat (homedir, &home_stat) != 0)
-     {
-       errsv = errno;
-@@ -2424,6 +2477,22 @@ g_local_file_make_directory (GFile         *file,
+@@ -2424,6 +2464,22 @@ g_local_file_make_directory (GFile         *file,
  }
  
  #ifdef HAVE_SYMLINK
@@ -312,7 +274,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
  static gboolean
  g_local_file_make_symbolic_link (GFile         *file,
  				 const char    *symlink_value,
-@@ -2431,8 +2500,18 @@ g_local_file_make_symbolic_link (GFile         *file,
+@@ -2431,8 +2487,18 @@ g_local_file_make_symbolic_link (GFile         *file,
  				 GError       **error)
  {
    GLocalFile *local = G_LOCAL_FILE (file);
@@ -333,7 +295,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
      {
        int errsv = errno;
  
-@@ -2687,6 +2766,11 @@ g_local_file_monitor_file (GFile             *file,
+@@ -2687,6 +2753,11 @@ g_local_file_monitor_file (GFile             *file,
    return g_local_file_monitor_new_for_path (local_file->filename, FALSE, flags, error);
  }
  
@@ -345,7 +307,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
  /* Here is the GLocalFile implementation of g_file_measure_disk_usage().
   *
   * If available, we use fopenat() in preference to filenames for
-@@ -2722,7 +2806,7 @@ g_local_file_measure_size_error (GFileMeasureFlags   flags,
+@@ -2722,7 +2793,7 @@ g_local_file_measure_size_error (GFileMeasureFlags   flags,
        if (!error)
          return FALSE;
  
@@ -354,7 +316,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
        /* If using openat() we need to rebuild the filename for the message */
        filename = g_string_new (name->data);
        for (node = name->next; node; node = node->next)
-@@ -2827,7 +2911,7 @@ g_local_file_measure_size_of_file (gint           parent_fd,
+@@ -2827,7 +2898,7 @@ g_local_file_measure_size_of_file (gint           parent_fd,
    if (g_cancellable_set_error_if_cancelled (state->cancellable, error))
      return FALSE;
  
@@ -363,7 +325,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
    if (g_local_file_fstatat (parent_fd, name->data, AT_SYMLINK_NOFOLLOW,
                              G_LOCAL_FILE_STAT_FIELD_BASIC_STATS,
                              G_LOCAL_FILE_STAT_FIELD_ALL & (~G_LOCAL_FILE_STAT_FIELD_ATIME),
-@@ -2916,14 +3000,14 @@ g_local_file_measure_size_of_file (gint           parent_fd,
+@@ -2916,14 +2987,14 @@ g_local_file_measure_size_of_file (gint           parent_fd,
    if (S_ISDIR (_g_stat_mode (&buf)))
      {
        int dir_fd = -1;
@@ -380,7 +342,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
  #ifdef HAVE_OPEN_O_DIRECTORY
        dir_fd = openat (parent_fd, name->data, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
  #else
-@@ -2952,7 +3036,7 @@ g_local_file_measure_size_of_contents (gint           fd,
+@@ -2952,7 +3023,7 @@ g_local_file_measure_size_of_contents (gint           fd,
    GDir *dir;
    gint saved_errno;
  
@@ -389,7 +351,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
    {
      /* If this fails, we want to preserve the errno from fdopendir() */
      DIR *dirp;
-@@ -2968,7 +3052,7 @@ g_local_file_measure_size_of_contents (gint           fd,
+@@ -2968,7 +3039,7 @@ g_local_file_measure_size_of_contents (gint           fd,
  
    if (dir == NULL)
      {
@@ -398,7 +360,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
        close (fd);
  #endif
  
-@@ -2980,7 +3064,7 @@ g_local_file_measure_size_of_contents (gint           fd,
+@@ -2980,7 +3051,7 @@ g_local_file_measure_size_of_contents (gint           fd,
        GSList node;
  
        node.next = dir_name;
@@ -407,7 +369,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
        node.data = (gchar *) name;
  #else
        node.data = g_build_filename (dir_name->data, name, NULL);
-@@ -2988,7 +3072,7 @@ g_local_file_measure_size_of_contents (gint           fd,
+@@ -2988,7 +3059,7 @@ g_local_file_measure_size_of_contents (gint           fd,
  
        success = g_local_file_measure_size_of_file (fd, &node, state, error);
  
@@ -416,7 +378,7 @@ diff -ruN gA/glib-2.80.4/gio/glocalfile.c gB/glib-2.80.4/gio/glocalfile.c
        g_free (node.data);
  #endif
      }
-@@ -3019,7 +3103,7 @@ g_local_file_measure_disk_usage (GFile                         *file,
+@@ -3019,7 +3090,7 @@ g_local_file_measure_disk_usage (GFile                         *file,
    state.progress_callback = progress_callback;
    state.progress_data = progress_data;
  
@@ -765,36 +727,6 @@ diff -ruN gA/glib-2.80.4/gio/tests/testfilemonitor.c gB/glib-2.80.4/gio/tests/te
  #else
    return FALSE;
  #endif
-diff -ruN gA/glib-2.80.4/gio/tests/trash.c gB/glib-2.80.4/gio/tests/trash.c
---- glib-2.80.4/gio/tests/trash.c
-+++ glib-2.80.4/gio/tests/trash.c
-@@ -28,6 +28,17 @@
- #include <gio/gunixmounts.h>
- 
- /* Test that g_file_trash() returns G_IO_ERROR_NOT_SUPPORTED for files on system mounts. */
-+static const char *
-+home_dir (void)
-+{
-+#ifdef __amigaos__
-+  /* the default, "/sys", stands for SYS: */
-+  if (g_getenv ("HOME") == NULL)
-+    return "SYS:";
-+#endif
-+  return g_get_home_dir ();
-+}
-+
- static void
- test_trash_not_supported (void)
- {
-@@ -50,7 +61,7 @@ test_trash_not_supported (void)
-   g_test_message ("File: %s (parent st_dev: %" G_GUINT64_FORMAT ")",
-                   g_file_peek_path (file), (guint64) parent_stat.st_dev);
- 
--  g_assert_cmpint (g_stat (g_get_home_dir (), &home_stat), ==, 0);
-+  g_assert_cmpint (g_stat (home_dir (), &home_stat), ==, 0);
-   g_test_message ("Home: %s (st_dev: %" G_GUINT64_FORMAT ")",
-                   g_get_home_dir (), (guint64) home_stat.st_dev);
- 
 diff -ruN gA/glib-2.80.4/glib/gbacktrace.c gB/glib-2.80.4/glib/gbacktrace.c
 --- glib-2.80.4/glib/gbacktrace.c
 +++ glib-2.80.4/glib/gbacktrace.c
@@ -2836,7 +2768,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  /**
   * g_memmove: 
   * @dest: the destination address to copy the bytes to.
-@@ -234,6 +239,258 @@ g_find_program_in_path (const gchar *program)
+@@ -234,6 +239,281 @@ g_find_program_in_path (const gchar *program)
  
  #endif
  
@@ -2938,6 +2870,29 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
 +
 +  g_free (canon);
 +  return full;
++}
++
++/* The home folder of a user who has not set one: the folder that this program was
++ * loaded from. This is the full path: "PROGDIR:" is another folder in every
++ * program, so it could not be given to one. In Unix path mode it is "/Vol/x", as
++ * from getcwd(). A resident program has no folder, and gets SYS:. */
++static gchar *
++amiga_default_home (void)
++{
++  BPTR lock = IDOS->GetProgramDir ();
++  char path[1024];
++  gsize len;
++
++  if (lock == 0 || !IDOS->NameFromLock (lock, path, sizeof path))
++    return g_strdup (amiga_unix_paths () ? "/sys" : "SYS:");
++
++  if (!amiga_unix_paths ())
++    return g_strdup (path);
++
++  len = strcspn (path, ":");
++  if (path[len] == '\0' || path[len + 1] == '\0')
++    return g_strdup_printf ("/%.*s", (int) len, path);
++  return g_strdup_printf ("/%.*s/%s", (int) len, path, path + len + 1);
 +}
 +
 +/* PROGRAM in the folder DIR, or NULL if there is no such program */
@@ -3095,7 +3050,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  /**
   * g_find_program_in_path:
   * @program: (type filename): a program name in the GLib file name encoding
-@@ -256,6 +513,10 @@ g_find_program_in_path (const gchar *program)
+@@ -256,6 +536,10 @@ g_find_program_in_path (const gchar *program)
   * the program is found, the return value contains the full name
   * including the type suffix.
   *
@@ -3106,7 +3061,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
   * Returns: (type filename) (transfer full) (nullable): a newly-allocated
   *   string with the absolute path, or %NULL
   **/
-@@ -361,7 +622,11 @@ g_find_program_for_path (const char *program,
+@@ -361,7 +645,11 @@ g_find_program_for_path (const char *program,
            g_clear_pointer (&program_path, g_free);
  
            if (g_path_is_absolute (original_program))
@@ -3118,7 +3073,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
          }
      }
  
-@@ -515,7 +780,11 @@ g_find_program_for_path (const char *program,
+@@ -515,7 +803,11 @@ g_find_program_for_path (const char *program,
    g_free ((gchar *) path_copy);
  #endif
  
@@ -3130,99 +3085,34 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  }
  
  /* The functions below are defined this way for compatibility reasons.
-@@ -884,6 +1153,17 @@ g_build_home_dir (void)
+@@ -884,6 +1176,16 @@ g_build_home_dir (void)
         */
        UserDatabaseEntry *entry = g_get_user_database_entry ();
        home_dir = g_strdup (entry->home_dir);
 +
 +#ifdef __amigaos__
-+      /* clib4 names its default home folder "/sys", newer versions "SYS:".
-+       * Keep "/sys": programs append "/name" to the home folder, and
-+       * "SYS:/name" would be the parent of SYS:. */
-+      if (g_strcmp0 (home_dir, "SYS:") == 0)
++      /* AmigaOS has no home folders. "/sys" and "SYS:" are only the defaults of
++       * clib4 and usergroup.library, so a program uses its own folder instead. */
++      if (home_dir == NULL || strcmp (home_dir, "/sys") == 0 || strcmp (home_dir, "SYS:") == 0)
 +        {
 +          g_free (home_dir);
-+          home_dir = g_strdup ("/sys");
++          home_dir = amiga_default_home ();
 +        }
 +#endif
      }
  
    /* If we have been denied access to /etc/passwd (for example, by an
-@@ -1860,6 +2140,33 @@ g_set_user_dirs (const gchar *first_dir_type,
-   G_UNLOCK (g_utils_global);
- }
- 
-+#ifdef __amigaos__
-+/* Without $HOME and a DIR= in the user entry, HOME_DIR is clib4's default,
-+ * "/sys". Only clib4's Unix path mode reads that as SYS:. In AmigaDOS names it
-+ * is the folder "sys" in the parent of the current folder, so a program's
-+ * settings would depend on where it was started. Use SYS: for the user's
-+ * settings folder DIR then, unless DIR exists already. Nothing changes in Unix
-+ * path mode, where "/sys" and "SYS:" are the same folder. Takes ownership of
-+ * DIR. */
-+static gchar *
-+amiga_user_dir (const gchar *home_dir,
-+                gchar       *dir)
-+{
-+  gchar *sys_dir;
-+
-+  if (g_getenv ("HOME") != NULL || strcmp (home_dir, "/sys") != 0 ||
-+      g_file_test (dir, G_FILE_TEST_IS_DIR))
-+    return dir;
-+
-+  if (amiga_unix_paths ())
-+    return dir;
-+
-+  sys_dir = g_strconcat ("SYS:", dir + strlen ("/sys/"), NULL);
-+  g_free (dir);
-+  return sys_dir;
-+}
-+#endif
-+
- static gchar *
- g_build_user_data_dir (void)
- {
-@@ -1877,6 +2184,9 @@ g_build_user_data_dir (void)
-       gchar *home_dir = g_build_home_dir ();
-       g_free (data_dir);
-       data_dir = g_build_filename (home_dir, ".local", "share", NULL);
-+#ifdef __amigaos__
-+      data_dir = amiga_user_dir (home_dir, data_dir);
-+#endif
-       g_free (home_dir);
-     }
- 
-@@ -1941,6 +2251,9 @@ g_build_user_config_dir (void)
-     {
-       gchar *home_dir = g_build_home_dir ();
-       config_dir = g_build_filename (home_dir, ".config", NULL);
-+#ifdef __amigaos__
-+      config_dir = amiga_user_dir (home_dir, config_dir);
-+#endif
-       g_free (home_dir);
-     }
- 
-@@ -2004,6 +2317,9 @@ g_build_user_cache_dir (void)
-     {
-       gchar *home_dir = g_build_home_dir ();
-       cache_dir = g_build_filename (home_dir, ".cache", NULL);
-+#ifdef __amigaos__
-+      cache_dir = amiga_user_dir (home_dir, cache_dir);
-+#endif
-       g_free (home_dir);
-     }
- 
-@@ -2066,6 +2382,9 @@ g_build_user_state_dir (void)
-     {
-       gchar *home_dir = g_build_home_dir ();
-       state_dir = g_build_filename (home_dir, ".local/state", NULL);
-+#ifdef __amigaos__
-+      state_dir = amiga_user_dir (home_dir, state_dir);
-+#endif
-       g_free (home_dir);
-     }
- 
-@@ -2684,6 +3003,61 @@ g_win32_get_system_data_dirs_for_module (void (*address_of_function)(void))
+@@ -923,6 +1225,9 @@ g_build_home_dir (void)
+  * should either directly check the `HOME` environment variable yourself
+  * or unset it before calling any functions in GLib.
+  *
++ * On AmigaOS, the default is the folder of the program, if neither `HOME` nor
++ * the user database names another folder than `SYS:`.
++ *
+  * Returns: (type filename) (transfer none): the current user's home directory
+  */
+ const gchar *
+@@ -2684,6 +2989,61 @@ g_win32_get_system_data_dirs_for_module (void (*address_of_function)(void))
  
  #endif
  
@@ -3284,7 +3174,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  static gchar **
  g_build_system_data_dirs (void)
  {
-@@ -2693,7 +3067,9 @@ g_build_system_data_dirs (void)
+@@ -2693,7 +3053,9 @@ g_build_system_data_dirs (void)
    /* These checks are the same as the ones that g_win32_get_system_data_dirs_for_module()
     * does. Please keep them in sync.
     */
@@ -3295,7 +3185,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
    if (!data_dirs || !data_dirs[0])
      data_dirs = "/usr/local/share/:/usr/share/";
  
-@@ -2719,6 +3095,14 @@ g_build_system_data_dirs (void)
+@@ -2719,6 +3081,14 @@ g_build_system_data_dirs (void)
   * [XDG Base Directory Specification](http://www.freedesktop.org/Standards/basedir-spec)
   * In this case the list of directories retrieved will be `XDG_DATA_DIRS`.
   *
@@ -3310,7 +3200,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
   * On Windows it follows XDG Base Directory Specification if `XDG_DATA_DIRS` is defined.
   * If `XDG_DATA_DIRS` is undefined,
   * the first elements in the list are the Application Data
-@@ -2790,6 +3174,8 @@ g_build_system_config_dirs (void)
+@@ -2790,6 +3160,8 @@ g_build_system_config_dirs (void)
  
        g_free (special_conf_dirs);
      }
@@ -3319,7 +3209,7 @@ diff -ruN gA/glib-2.80.4/glib/gutils.c gB/glib-2.80.4/glib/gutils.c
  #else
    if (!conf_dirs || !conf_dirs[0])
      conf_dirs = "/etc/xdg";
-@@ -2811,6 +3197,14 @@ g_build_system_config_dirs (void)
+@@ -2811,6 +3183,14 @@ g_build_system_config_dirs (void)
   * [XDG Base Directory Specification](http://www.freedesktop.org/Standards/basedir-spec).
   * In this case the list of directories retrieved will be `XDG_CONFIG_DIRS`.
   *
@@ -3647,15 +3537,17 @@ diff -ruN gA/glib-2.80.4/glib/tests/uri.c gB/glib-2.80.4/glib/tests/uri.c
 diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
 --- glib-2.80.4/glib/tests/utils.c
 +++ glib-2.80.4/glib/tests/utils.c
-@@ -37,6 +37,7 @@
+@@ -37,6 +37,9 @@
  #include <stdarg.h>
  #ifdef G_OS_UNIX
  #include <sys/utsname.h>
++#include <pwd.h>
++#include <sys/stat.h>
 +#include <unistd.h>  /* clib4 declares realpath() here */
  #endif
  #ifdef G_OS_WIN32
  #include <windows.h>
-@@ -456,7 +457,13 @@ test_find_program (void)
+@@ -456,7 +459,13 @@ test_find_program (void)
  {
    gchar *res;
  
@@ -3670,7 +3562,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
    gchar *relative_path;
    gchar *absolute_path;
    gchar *cwd;
-@@ -513,6 +520,19 @@ find_program_for_path (const char *program,
+@@ -513,6 +522,19 @@ find_program_for_path (const char *program,
                         const char *path,
                         const char *working_dir)
  {
@@ -3690,7 +3582,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
    return GLIB_PRIVATE_CALL(g_find_program_for_path) (program, path, working_dir);
  }
  
-@@ -552,6 +572,10 @@ test_find_program_for_path (void)
+@@ -552,6 +574,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -3701,7 +3593,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -561,6 +585,10 @@ test_find_program_for_path (void)
+@@ -561,6 +587,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -3712,7 +3604,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -570,6 +598,10 @@ test_find_program_for_path (void)
+@@ -570,6 +600,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -3723,7 +3615,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -579,6 +611,10 @@ test_find_program_for_path (void)
+@@ -579,6 +613,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -3734,7 +3626,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -594,6 +630,10 @@ test_find_program_for_path (void)
+@@ -594,6 +632,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -3745,7 +3637,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -609,6 +649,10 @@ test_find_program_for_path (void)
+@@ -609,6 +651,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -3756,7 +3648,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -623,6 +667,10 @@ test_find_program_for_path (void)
+@@ -623,6 +669,10 @@ test_find_program_for_path (void)
  #ifdef __APPLE__
    g_assert_nonnull (found_path);
    g_assert_true (g_str_has_suffix (found_path, exe_path));
@@ -3767,7 +3659,7 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
  #else
    g_assert_cmpstr (exe_path, ==, found_path);
  #endif
-@@ -631,7 +679,7 @@ test_find_program_for_path (void)
+@@ -631,7 +681,7 @@ test_find_program_for_path (void)
    g_assert_null (find_program_for_path (command_to_find,
      G_SEARCHPATH_SEPARATOR_S "other-sub-path" G_SEARCHPATH_SEPARATOR_S, tmp));
  
@@ -3776,27 +3668,41 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
    found_path = find_program_for_path ("sh", NULL, tmp);
    g_assert_nonnull (found_path);
    g_clear_pointer (&found_path, g_free);
-@@ -814,6 +862,19 @@ test_hostname (void)
+@@ -814,6 +864,33 @@ test_hostname (void)
  }
  
  #ifdef G_OS_UNIX
-+/* The path that the settings folder DIR should have, NAME in the home folder */
-+static gchar *
-+expected_user_dir (const gchar *dir, const gchar *name)
-+{
 +#ifdef __amigaos__
-+  /* SYS: takes the place of clib4's default home, "/sys", if DIR is new */
-+  if (g_getenv ("HOME") == NULL && strcmp (g_get_home_dir (), "/sys") == 0 &&
-+      g_str_has_prefix (dir, "SYS:"))
-+    return g_strconcat ("SYS:", name, NULL);
-+#endif
-+  return g_build_filename (g_get_home_dir (), name, NULL);
++/* The default home folder is the folder of the program, with its full path */
++static void
++test_amiga_home (void)
++{
++  const gchar *home = g_get_home_dir ();
++  const struct passwd *pw = getpwuid (getuid ());
++  struct stat home_stat, prog_stat;
++
++  if (g_getenv ("HOME") != NULL ||
++      (pw != NULL && pw->pw_dir != NULL &&
++       strcmp (pw->pw_dir, "/sys") != 0 && strcmp (pw->pw_dir, "SYS:") != 0))
++    {
++      g_test_skip ("The user has set a home folder");
++      return;
++    }
++
++  g_test_message ("Home: %s", home);
++  g_assert_true (g_path_is_absolute (home));
++  g_assert_false (g_str_has_prefix (home, "PROGDIR:"));
++  g_assert_cmpint (stat (home, &home_stat), ==, 0);
++  g_assert_cmpint (stat ("PROGDIR:", &prog_stat), ==, 0);
++  g_assert_cmpuint (home_stat.st_dev, ==, prog_stat.st_dev);
++  g_assert_cmpuint (home_stat.st_ino, ==, prog_stat.st_ino);
 +}
++#endif
 +
  static void
  test_xdg_dirs (void)
  {
-@@ -822,38 +883,38 @@ test_xdg_dirs (void)
+@@ -822,39 +899,39 @@ test_xdg_dirs (void)
    const gchar * const *dirs;
    gchar *s;
  
@@ -3804,11 +3710,10 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
 +
    xdg = g_strdup (g_getenv ("XDG_CONFIG_HOME"));
    if (!xdg)
--    xdg = g_build_filename (g_get_home_dir (), ".config", NULL);
--
--  dir = g_get_user_config_dir ();
-+    xdg = expected_user_dir (dir, ".config");
+     xdg = g_build_filename (g_get_home_dir (), ".config", NULL);
  
+-  dir = g_get_user_config_dir ();
+-
    g_assert_cmpstr (dir, ==, xdg);
    g_free (xdg);
  
@@ -3816,11 +3721,10 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
 +
    xdg = g_strdup (g_getenv ("XDG_DATA_HOME"));
    if (!xdg)
--    xdg = g_build_filename (g_get_home_dir (), ".local", "share", NULL);
--
--  dir = g_get_user_data_dir ();
-+    xdg = expected_user_dir (dir, ".local/share");
+     xdg = g_build_filename (g_get_home_dir (), ".local", "share", NULL);
  
+-  dir = g_get_user_data_dir ();
+-
    g_assert_cmpstr (dir, ==, xdg);
    g_free (xdg);
  
@@ -3828,11 +3732,10 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
 +
    xdg = g_strdup (g_getenv ("XDG_CACHE_HOME"));
    if (!xdg)
--    xdg = g_build_filename (g_get_home_dir (), ".cache", NULL);
--
--  dir = g_get_user_cache_dir ();
-+    xdg = expected_user_dir (dir, ".cache");
+     xdg = g_build_filename (g_get_home_dir (), ".cache", NULL);
  
+-  dir = g_get_user_cache_dir ();
+-
    g_assert_cmpstr (dir, ==, xdg);
    g_free (xdg);
  
@@ -3840,14 +3743,14 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
 +
    xdg = g_strdup (g_getenv ("XDG_STATE_HOME"));
    if (!xdg)
--    xdg = g_build_filename (g_get_home_dir (), ".local/state", NULL);
--
--  dir = g_get_user_state_dir ();
-+    xdg = expected_user_dir (dir, ".local/state");
+     xdg = g_build_filename (g_get_home_dir (), ".local/state", NULL);
  
+-  dir = g_get_user_state_dir ();
+-
    g_assert_cmpstr (dir, ==, xdg);
    g_free (xdg);
-@@ -873,6 +934,27 @@ test_xdg_dirs (void)
+ 
+@@ -873,6 +950,27 @@ test_xdg_dirs (void)
  
    dirs = g_get_system_config_dirs ();
  
@@ -3875,6 +3778,16 @@ diff -ruN gA/glib-2.80.4/glib/tests/utils.c gB/glib-2.80.4/glib/tests/utils.c
    s = g_strjoinv (":", (gchar **)dirs);
  
    g_assert_cmpstr (s, ==, xdg);
+@@ -1358,6 +1456,9 @@ main (int   argc,
+   g_test_add_func ("/utils/hostname", test_hostname);
+ #ifdef G_OS_UNIX
+   g_test_add_func ("/utils/xdgdirs", test_xdg_dirs);
++#ifdef __amigaos__
++  g_test_add_func ("/utils/amiga-home", test_amiga_home);
++#endif
+ #endif
+   g_test_add_func ("/utils/specialdir", test_special_dir);
+   g_test_add_func ("/utils/specialdir/desktop", test_desktop_special_dir);
 diff -ruN gA/glib-2.80.4/gmodule/tests/meson.build gB/glib-2.80.4/gmodule/tests/meson.build
 --- glib-2.80.4/gmodule/tests/meson.build
 +++ glib-2.80.4/gmodule/tests/meson.build
