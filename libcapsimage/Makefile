@@ -32,6 +32,7 @@ init: download patches ## Download the archive and initialize the build
 .PHONY: patches
 patches:
 	@echo "${CCPINK}${CCBOLD}\n-> Apply the patches\n${CCEND}"
+	@sed -i 's/\r$$//' ./${PKGNAME}/CAPSImg/stdafx.h
 	@patch -s -p0 < ./patch-${LIB_VERSION}.diff
 
 .PHONY: build
