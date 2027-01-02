@@ -55,3 +55,11 @@ diff -ruN capsimage-5.1/CAPSImg/Makefile.in capsimage-5.1-patched/CAPSImg/Makefi
  	install -d $(DESTDIR)$(libdir)
  	install $(LIBRARY) $(DESTDIR)$(libdir)/$(LIBRARY)
 +	install $(STATIC_LIBRARY) $(prefix)/$(STATIC_LIBRARY)
+diff -ruN capsimage-5.1/CAPSImg/stdafx.h capsimage-5.1-patched/CAPSImg/stdafx.h
+--- capsimage-5.1/CAPSImg/stdafx.h	2014-06-19 10:59:18.000000000 +0000
++++ capsimage-5.1-patched/CAPSImg/stdafx.h	2027-01-02 00:00:00.000000000 +0000
+@@ -48 +48,3 @@
+-#define INTEL
++#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
++#define INTEL
++#endif
