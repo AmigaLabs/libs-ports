@@ -5,6 +5,8 @@
 GLIB_MAJMIN=2.80
 GLIB_VERSION=2.80.4
 LIBC?=clib4
+# true: GLib functions check their arguments, and warn about wrong ones
+GLIB_CHECKS?=false
 
 PKGNAME=glib-${GLIB_VERSION}
 PREFIX=${SDK_PATH}/local/${LIBC}
@@ -29,7 +31,7 @@ setup: download
 		-Dnls=disabled -Dlibmount=disabled -Dselinux=disabled \
 		-Dxattr=false -Dsysprof=disabled -Dintrospection=disabled \
 		-Dgtk_doc=false -Dglib_debug=disabled -Dglib_assert=false \
-		-Dglib_checks=false
+		-Dglib_checks=${GLIB_CHECKS}
 
 build: setup
 	cd ${PKGNAME} && ninja -C build
